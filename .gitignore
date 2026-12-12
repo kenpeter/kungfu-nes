@@ -1,2 +1,5 @@
-logs
-kungfu_ppo_final.zip
+/target
+checkpoints/
+saved_checkpoints/
+*.log
+old_checkpoints/
