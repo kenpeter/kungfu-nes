@@ -69,7 +69,7 @@ pub struct EnvConfig {
 impl Default for EnvConfig {
     fn default() -> Self {
         Self {
-            frame_skip: 1,
+            frame_skip: 2,
             sticky_action_prob: 0.25,
             reset_state_machine_max_frames: 600,
             step_state_machine_max_frames: 180,

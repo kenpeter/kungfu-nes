@@ -6,6 +6,7 @@ use kungfu_rl_rs::dqn::{AgentConfig, DqnAgent, Transition, save_checkpoint, save
 use kungfu_rl_rs::env::{Action, EnvConfig, NesEnv, RewardConfig, ram};
 use kungfu_rl_rs::eval::run_eval;
 use kungfu_rl_rs::train_parallel::{self, TrainParallelArgs};
+use kungfu_rl_rs::ppo::{PlayPpoArgs, PpoArgs, play_ppo, train_ppo};
 use rand::Rng;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -863,18 +864,33 @@ fn manual(args: &ManualArgs) -> Result<()> {
 // =============================================================================
 
 #[derive(Parser)]
-#[command(name = "kungfu-rl", about = "Kung Fu Master NES — DQN RL Agent")]
+#[command(
+    name = "kungfu-rl",
+    about = "Kung Fu Master NES — PPO RL Agent (default; DQN via train-dqn/train-parallel)"
+)]
 struct Cli {
+    /// Defaults to PPO training when omitted.
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
     Explore(ExploreArgs),
-    Train(TrainArgs),
+    /// Train with PPO (default algorithm).
+    Train(PpoArgs),
+    /// Train with PPO (default algorithm, explicit form).
+    #[command(name = "ppo", alias = "train-ppo")]
+    Ppo(PpoArgs),
+    /// Train with DQN, single environment (legacy).
+    #[command(name = "train-dqn")]
+    TrainDqn(TrainArgs),
     TrainParallel(TrainParallelArgs),
+    /// Play a DQN model (legacy).
     Play(PlayArgs),
+    /// Play a PPO model.
+    #[command(name = "play-ppo")]
+    PlayPpo(PlayPpoArgs),
     Manual(ManualArgs),
     Baseline(BaselineArgs),
 }
@@ -895,7 +911,7 @@ struct TrainArgs {
     rom: PathBuf,
     #[arg(long, default_value = "5000000")]
     timesteps: u64,
-    #[arg(long, default_value = "4")]
+    #[arg(long, default_value = "2")]
     frame_skip: u32,
     #[arg(long, default_value_t = false)]
     render: bool,
@@ -929,7 +945,7 @@ struct PlayArgs {
     dump_weights: bool,
     #[arg(long, default_value = "0")]
     q_log_interval: u64,
-    #[arg(long, default_value = "4")]
+    #[arg(long, default_value = "2")]
     frame_skip: u32,
     #[arg(long, default_value = "0.25")]
     sticky_action_prob: f64,
@@ -972,12 +988,16 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // PPO is the default network: `train`, `ppo`, and no subcommand all train PPO.
     match &cli.command {
-        Commands::Explore(args) => explore(args),
-        Commands::Train(args) => train(args),
-        Commands::TrainParallel(args) => train_parallel::train_parallel(args),
-        Commands::Play(args) => play(args),
-        Commands::Manual(args) => manual(args),
-        Commands::Baseline(args) => baseline(args),
+        Some(Commands::Explore(args)) => explore(args),
+        Some(Commands::Train(args)) | Some(Commands::Ppo(args)) => train_ppo(args),
+        Some(Commands::TrainDqn(args)) => train(args),
+        Some(Commands::TrainParallel(args)) => train_parallel::train_parallel(args),
+        Some(Commands::Play(args)) => play(args),
+        Some(Commands::PlayPpo(args)) => play_ppo(args),
+        Some(Commands::Manual(args)) => manual(args),
+        Some(Commands::Baseline(args)) => baseline(args),
+        None => train_ppo(&PpoArgs::default()),
     }
 }

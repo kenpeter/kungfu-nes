@@ -6,7 +6,9 @@ pub mod dqn;
 pub mod env;
 pub mod eval;
 pub mod train_parallel;
+pub mod ppo;
 
+pub use ppo::{play_ppo, train_ppo, PlayPpoArgs, PpoAgent, PpoArgs, PpoConfig};
 pub use dqn::{AgentConfig, BatchTensors, DqnAgent, DqnNet, ReplayBuffer, TrainMeta, Transition};
 pub use env::{
     Action, EnvConfig, GameState, NesEnv, RewardBreakdown, RewardConfig, StepResult, ram,
