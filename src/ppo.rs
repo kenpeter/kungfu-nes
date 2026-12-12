@@ -57,24 +57,90 @@ impl Default for PpoConfig {
     }
 }
 
+/// Attention layer: computes scaled dot-product attention.
+/// Input: [batch, seq_len, hidden_dim]
+/// Output: [batch, seq_len, hidden_dim]
+pub struct AttentionLayer {
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    out_proj: Linear,
+    scale: f64,
+}
+
+impl AttentionLayer {
+    pub fn new(vs: VarBuilder, hidden_size: usize, num_heads: usize) -> Result<Self> {
+        let head_dim = hidden_size / num_heads;
+        let scale = (head_dim as f64).sqrt();
+        Ok(Self {
+            q_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("q"))?,
+            k_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("k"))?,
+            v_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("v"))?,
+            out_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("out"))?,
+            scale,
+        })
+    }
+
+    /// Forward pass for a single time step (seq_len=1)
+    /// For sequential processing, would need QKV reshaping
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let q = self.q_proj.forward(x)?;
+        let k = self.k_proj.forward(x)?;
+        let v = self.v_proj.forward(x)?;
+
+        // Scaled dot-product attention: attn = softmax(QK^T / sqrt(d_k)) V
+        let attn_scores = q.matmul(&k.transpose(1, 2)?)? / self.scale;
+        // Unwrap the Result<Tensor> to get &Tensor for softmax
+        let attn_scores: &Tensor = &attn_scores?;
+        let attn_weights = softmax(attn_scores, D::Minus1)?;
+        let out = attn_weights.matmul(&v)?;
+
+        self.out_proj.forward(&out)
+    }
+}
+
+impl Default for AttentionLayer {
+    fn default() -> Self {
+        // Will need vs to initialize properly; use with caution
+        panic!("AttentionLayer must be constructed via new(), not Default")
+    }
+}
+
 /// Actor: state -> action logits.
 pub struct Actor {
     fc1: Linear,
+    attention: Option<AttentionLayer>,
     fc2: Linear,
     fc3: Linear,
 }
 
 impl Actor {
-    pub fn new(vs: VarBuilder, hidden: usize) -> Result<Self> {
+    pub fn new(vs: VarBuilder, hidden: usize, use_attention: bool) -> Result<Self> {
         Ok(Self {
             fc1: candle_nn::linear(STATE_DIM, hidden, vs.pp("actor_fc1"))?,
+            attention: if use_attention {
+                // We'll initialize later; for now None
+                None
+            } else {
+                None
+            },
             fc2: candle_nn::linear(hidden, hidden, vs.pp("actor_fc2"))?,
             fc3: candle_nn::linear(hidden, Action::COUNT, vs.pp("actor_fc3"))?,
         })
     }
 
+    /// Forward pass with optional attention
+    /// Flow: state -> f1 -> ReLU -> (attention) -> f2 -> ReLU -> f3 -> logits
     pub fn logits(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let h = self.fc1.forward(x)?.relu()?;
+
+        // Optional attention layer
+        let h = if let Some(attn) = &self.attention {
+            attn.forward(&h)?
+        } else {
+            h
+        };
+
         let h = self.fc2.forward(&h)?.relu()?;
         self.fc3.forward(&h)
     }
@@ -148,7 +214,7 @@ impl PpoAgent {
         let varmap = VarMap::new();
         let actor_vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
         let critic_vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
-        let actor = Actor::new(actor_vb, config.hidden_size)?;
+        let actor = Actor::new(actor_vb, config.hidden_size, false)?;
         let critic = Critic::new(critic_vb, config.hidden_size)?;
         let optimizer = AdamW::new(
             varmap.all_vars(),

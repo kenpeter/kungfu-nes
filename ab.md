@@ -5,6 +5,38 @@ ROM: `/home/kenpeter/work/kungfu-nes/kungfu.nes` (40KB)
 
 ---
 
+## PPO Architecture
+
+The PPO agent uses a simpler actor-critic architecture with 3-layer MLPs:
+
+```
+State [f32; 99]
+    │
+    ├──→ Actor (policy): fc1 → ReLU → fc2 → ReLU → fc3 → logits(13 actions)
+    │                                     (hidden_size=256 default)
+    │
+    └──→ Critic (value): fc1 → ReLU → fc2 → ReLU → fc3 → value V(s) (1 scalar)
+                                              (hidden_size=256 default)
+```
+
+**Actor network** (`src/ppo.rs:61-81`):
+- 3 fully connected layers: STATE_DIM → hidden → hidden → Action::COUNT
+- ReLU activation between layers
+- Output: raw logits for all 13 actions
+
+**Critic network** (`src/ppo.rs:84-104`):
+- 3 fully connected layers: STATE_DIM → hidden → hidden → 1
+- ReLU activation between layers
+- Output: state value V(s) (single scalar)
+
+**PPO training** (`src/ppo.rs:259-349`):
+- Clipped surrogate objective with clip_range=0.2
+- Generalized Advantage Estimation (GAE) with gamma=0.99, lambda=0.95
+- Multiple epochs (default 4) over minibatches
+- Entropy bonus (ent_coef=0.01) and value loss (vf_coef=0.5)
+
+---
+
 ## Overview
 
 DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
@@ -114,6 +146,36 @@ DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 | Optimizer | AdamW |
 | Target update | Soft update (tau=0.005) |
 | Gradient clipping | Yes (max_grad_norm) |
+
+### PPO Architecture
+
+The PPO agent uses a simpler actor-critic architecture with 3-layer MLPs:
+
+```
+State [f32; 99]
+    │
+    ├──→ Actor (policy): fc1 → ReLU → fc2 → ReLU → fc3 → logits(13 actions)
+    │                                     (hidden_size=256 default)
+    │
+    └──→ Critic (value): fc1 → ReLU → fc2 → ReLU → fc3 → value V(s) (1 scalar)
+                                              (hidden_size=256 default)
+```
+
+**Actor network** (`src/ppo.rs:61-81`):
+- 3 fully connected layers: STATE_DIM → hidden → hidden → Action::COUNT
+- ReLU activation between layers
+- Output: raw logits for all 13 actions
+
+**Critic network** (`src/ppo.rs:84-104`):
+- 3 fully connected layers: STATE_DIM → hidden → hidden → 1
+- ReLU activation between layers
+- Output: state value V(s) (single scalar)
+
+**PPO training** (`src/ppo.rs:259-349`):
+- Clipped surrogate objective with clip_range=0.2
+- Generalized Advantage Estimation (GAE) with gamma=0.99, lambda=0.95
+- Multiple epochs (default 4) over minibatches
+- Entropy bonus (ent_coef=0.01) and value loss (vf_coef=0.5)
 
 ---
 
