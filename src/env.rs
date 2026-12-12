@@ -35,9 +35,9 @@ impl Default for RewardConfig {
         Self {
             energy_damage_multiplier: 1.0,
             max_valid_score_delta: 5_000,
-            score_divisor: 100.0,
+            score_divisor: 50.0,
             max_score_reward: 5.0,
-            reward_scale: 0.1,
+            reward_scale: 0.5,
             hp_damage_multiplier: 0.50,
             hp_delta_sanity_bound: -200,
             movement_reward_per_pixel: 0.15,
@@ -46,7 +46,7 @@ impl Default for RewardConfig {
             floor_completion_bonus: 20.0,
             boss_damage_multiplier: 2.0,
             time_penalty: -0.002,
-            death_penalty: -20.0,
+            death_penalty: -75.0,
             max_energy_drop: 4,
         }
     }
@@ -69,7 +69,7 @@ pub struct EnvConfig {
 impl Default for EnvConfig {
     fn default() -> Self {
         Self {
-            frame_skip: 4,
+            frame_skip: 1,
             sticky_action_prob: 0.25,
             reset_state_machine_max_frames: 600,
             step_state_machine_max_frames: 180,
