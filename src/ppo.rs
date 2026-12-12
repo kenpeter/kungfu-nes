@@ -469,7 +469,7 @@ fn select_device(cpu: bool) -> Device {
 pub struct PpoArgs {
     #[arg(long, default_value = "kungfu.nes")]
     pub rom: PathBuf,
-    #[arg(long, default_value = "2000000")]
+    #[arg(long, default_value = "60000000")]
     pub timesteps: u64,
     #[arg(long, default_value = "2")]
     pub frame_skip: u32,
@@ -492,7 +492,7 @@ impl Default for PpoArgs {
     fn default() -> Self {
         Self {
             rom: PathBuf::from("kungfu.nes"),
-            timesteps: 2_000_000,
+            timesteps: 60_000_000,
             frame_skip: 2,
             num_envs: 11,
             checkpoint_dir: PathBuf::from("checkpoints_ppo"),
