@@ -124,7 +124,88 @@ pub mod ram {
     pub const TIMER_DIGITS: [u16; 4] = [0x0390, 0x0391, 0x0392, 0x0393];
 
     pub const BOSS_HP: Option<u16> = Some(0x04A5);
+    /// Current floor/stage, 0-based: 0 = floor 1, …, 4 = floor 5.
+    /// The *same* four enemy slots (`ENEMY_TYPE` $0087-$008A etc.) are reused
+    /// on every floor — this byte selects which type IDs get spawned into them.
     pub const FLOOR: u16 = 0x005F;
+
+    // Enemy type IDs as stored in ENEMY_TYPE ($0087-$008A). Names for 0..=2 and
+    // the per-floor sets below were verified by an automated headless scan of
+    // the emulator (see `examples/scan_enemies.rs`): floor 1 legit play gave
+    // {0, 2}; poking FLOOR to 1/2/3/4 gave {0,1,2}, {0,1,2,13,15,16}, {0,1,2},
+    // {0,1,2}. This matches the Game A rosters in community walkthroughs
+    // (F1: Gripper+Knife Thrower; F2: +Tom Tom & falling objects;
+    //  F3/F5: Gripper+Knife+Tom Tom). Bosses use the separate BOSS_* slot
+    // ($00D3/$00B5/$00C5/$00BC/$00E4/$04A5), not these slots.
+    pub const ENEMY_GRIPPER: u8 = 0;
+    pub const ENEMY_TOM_TOM: u8 = 1; // short "tiny" enemy; y drops to ~95 when it somersaults
+    pub const ENEMY_KNIFE_THROWER: u8 = 2;
+    /// Falling-object types seen only on floor 2 (byte 1) in the scan:
+    /// 13 appeared at y=0 (10 frames), 15 fell y=0..168, 16 stayed at y=168.
+    /// They correspond to the floor-2 Dragon Ball / Snake Basket / Confetti
+    /// Ball family; the scan did not reliably distinguish which is which.
+    pub const ENEMY_FALLING_A: u8 = 13;
+    pub const ENEMY_FALLING_B: u8 = 15;
+    pub const ENEMY_FALLING_C: u8 = 16;
+
+    /// Enemy type IDs that spawn on a floor (floor = raw $005F byte, 0-based).
+    /// Unknown floors (>4, e.g. looped/Game B states) return the known set.
+    pub fn enemy_types_for_floor(floor: u8) -> &'static [u8] {
+        match floor {
+            0 => &[ENEMY_GRIPPER, ENEMY_KNIFE_THROWER],
+            1 => &[
+                ENEMY_GRIPPER,
+                ENEMY_TOM_TOM,
+                ENEMY_KNIFE_THROWER,
+                ENEMY_FALLING_A,
+                ENEMY_FALLING_B,
+                ENEMY_FALLING_C,
+            ],
+            2 | 3 | 4 => &[ENEMY_GRIPPER, ENEMY_TOM_TOM, ENEMY_KNIFE_THROWER],
+            _ => &[
+                ENEMY_GRIPPER,
+                ENEMY_TOM_TOM,
+                ENEMY_KNIFE_THROWER,
+                ENEMY_FALLING_A,
+                ENEMY_FALLING_B,
+                ENEMY_FALLING_C,
+            ],
+        }
+    }
+
+    /// Is `etype` a type that can appear in the enemy slots on `floor`?
+    /// Used to gate feature extraction and damage rewards to real spawns.
+    pub fn is_expected_enemy_type(floor: u8, etype: u8) -> bool {
+        enemy_types_for_floor(floor).contains(&etype)
+    }
+
+    /// Canonical class index (0..8) for the enemy-type one-hot in features.
+    /// Raw IDs 13/15/16 must NOT be clamped with `min(7)` (old bug: they all
+    /// looked like class 7). Unknown IDs (e.g. boss characters 3..=7 guessed
+    /// by the old explorer labels, never seen in these slots) return `None`.
+    pub fn enemy_class_index(etype: u8) -> Option<usize> {
+        match etype {
+            ENEMY_GRIPPER => Some(0),
+            ENEMY_TOM_TOM => Some(1),
+            ENEMY_KNIFE_THROWER => Some(2),
+            ENEMY_FALLING_A => Some(3),
+            ENEMY_FALLING_B => Some(4),
+            ENEMY_FALLING_C => Some(5),
+            _ => None,
+        }
+    }
+
+    pub fn enemy_type_name(etype: u8) -> &'static str {
+        match etype {
+            ENEMY_GRIPPER => "Gripper",
+            ENEMY_TOM_TOM => "Tom Tom",
+            ENEMY_KNIFE_THROWER => "Knife Thrower",
+            ENEMY_FALLING_A => "Falling A(13)",
+            ENEMY_FALLING_B => "Falling B(15)",
+            ENEMY_FALLING_C => "Falling C(16)",
+            _ => "Unknown",
+        }
+    }
 }
 
 // =============================================================================
@@ -365,7 +446,11 @@ impl GameState {
             attack: 0.0,
         }; 4];
         for (i, enemy_slot) in enemies.iter_mut().enumerate() {
-            if self.enemy_active[i] {
+            // Gate on the per-floor spawn table: a slot whose type cannot
+            // spawn on this floor is stale/transient RAM, not a real enemy.
+            if self.enemy_active[i]
+                && ram::is_expected_enemy_type(self.floor, self.enemy_type[i])
+            {
                 let mut dx_raw = self.enemy_x[i] as f32 - self.player_x as f32;
                 let dy_raw = self.enemy_y[i] as f32 - self.player_y as f32;
                 // Ensure it remains 0 or 1 in case raw value changes
@@ -378,8 +463,9 @@ impl GameState {
                 }
                 let abs_dx = dx_raw.abs() / 255.0;
                 let mut enemy_type = [0.0f32; 8];
-                let type_idx = (self.enemy_type[i] as usize).min(7);
-                enemy_type[type_idx] = 1.0;
+                if let Some(type_idx) = ram::enemy_class_index(self.enemy_type[i]) {
+                    enemy_type[type_idx] = 1.0;
+                }
                 let energy = if self.enemy_energy[i] == 0xFF {
                     0.0
                 } else {
@@ -879,6 +965,15 @@ impl NesEnv {
         self.deck.bus().peek(addr)
     }
 
+    /// Write a byte directly to (mirrored) WRAM, bypassing the CPU.
+    /// Used by RAM scanners / curriculum tools to e.g. set the floor byte
+    /// (`ram::FLOOR`) so enemies for a later floor can be observed without
+    /// having to clear every boss legitimately first.
+    pub fn poke(&mut self, addr: u16, val: u8) {
+        use tetanes_core::mem::Write;
+        self.deck.bus_mut().write(addr, val);
+    }
+
     pub fn read_score(&self) -> u32 {
         self.read_score_digits(&ram::SCORE_DIGITS)
     }
@@ -1157,6 +1252,7 @@ impl NesEnv {
             if prev.enemy_active[i]
                 && cur.enemy_active[i]
                 && prev.enemy_type[i] == cur.enemy_type[i]
+                && ram::is_expected_enemy_type(cur.floor, cur.enemy_type[i])
             {
                 let prev_energy = prev.enemy_energy[i];
                 let cur_energy = cur.enemy_energy[i];
@@ -1330,4 +1426,57 @@ pub struct StepResult {
     pub kills: u8,
     pub active_enemies: u8,
     pub playing: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_floor_enemy_types_match_scan() {
+        assert_eq!(ram::enemy_types_for_floor(0), &[0, 2]);
+        assert_eq!(ram::enemy_types_for_floor(1), &[0, 1, 2, 13, 15, 16]);
+        assert_eq!(ram::enemy_types_for_floor(2), &[0, 1, 2]);
+        assert_eq!(ram::enemy_types_for_floor(3), &[0, 1, 2]);
+        assert_eq!(ram::enemy_types_for_floor(4), &[0, 1, 2]);
+        assert!(ram::is_expected_enemy_type(0, ram::ENEMY_KNIFE_THROWER));
+        assert!(!ram::is_expected_enemy_type(0, ram::ENEMY_TOM_TOM));
+        assert!(!ram::is_expected_enemy_type(2, ram::ENEMY_FALLING_A));
+    }
+
+    #[test]
+    fn falling_types_do_not_collapse_to_class_7() {
+        assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_A), Some(3));
+        assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_B), Some(4));
+        assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_C), Some(5));
+        assert_eq!(ram::enemy_class_index(7), None);
+    }
+
+    fn state_with_enemy(floor: u8, etype: u8) -> GameState {
+        let mut s = GameState::default();
+        s.floor = floor;
+        s.player_x = 100;
+        s.player_y = 200;
+        s.enemy_active = [true, false, false, false];
+        s.enemy_x = [110, 0, 0, 0];
+        s.enemy_y = [200, 0, 0, 0];
+        s.enemy_type = [etype, 0, 0, 0];
+        s
+    }
+
+    #[test]
+    fn features_gate_enemies_by_floor() {
+        // Enemy feature block starts at index 15; type one-hot at 18..26.
+        let tomtom_on_f1 = state_with_enemy(0, ram::ENEMY_TOM_TOM).to_features();
+        assert_eq!(tomtom_on_f1[15], 0.0, "Tom Tom cannot spawn on floor 1");
+
+        let gripper_on_f1 = state_with_enemy(0, ram::ENEMY_GRIPPER).to_features();
+        assert_eq!(gripper_on_f1[15], 1.0);
+        assert_eq!(gripper_on_f1[18], 1.0);
+
+        let falling_on_f2 = state_with_enemy(1, ram::ENEMY_FALLING_C).to_features();
+        assert_eq!(falling_on_f2[15], 1.0);
+        assert_eq!(falling_on_f2[18 + 5], 1.0, "type 16 -> class 5");
+        assert_eq!(falling_on_f2[18 + 7], 0.0, "must not clamp to class 7");
+    }
 }

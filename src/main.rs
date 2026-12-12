@@ -678,24 +678,14 @@ fn explore(args: &ExploreArgs) -> Result<()> {
                 prev_vals[i] = val;
             }
 
-            let type_names = [
-                "Gripper",
-                "Tiny Grip",
-                "Knife Thr",
-                "Stick Ftr",
-                "Boomerang",
-                "Bigman",
-                "Magician",
-                "Mr. X",
-            ];
             for i in 0..4 {
                 let pose = env.peek(ram::ENEMY_POSE[i]);
                 if pose != 0 && pose != 0x7F {
-                    let etype = env.peek(ram::ENEMY_TYPE[i]) as usize;
+                    let etype = env.peek(ram::ENEMY_TYPE[i]);
                     let ex = env.peek(ram::ENEMY_X[i]);
                     let ey = env.peek(ram::ENEMY_Y[i]);
                     let ef = env.peek(ram::ENEMY_FACING[i]);
-                    let tname = type_names.get(etype).unwrap_or(&"Unknown");
+                    let tname = ram::enemy_type_name(etype);
                     let facing = if ef == 0 { "L" } else { "R" };
                     println!("\r  Enemy[{i}]: {tname:>9} @ ({ex},{ey}) facing={facing}");
                 }
