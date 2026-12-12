@@ -8,6 +8,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::env::{Action, EnvConfig, NesEnv, RewardConfig};
@@ -215,6 +216,45 @@ impl PpoAgent {
         Ok((action, log_prob, value))
     }
 
+    /// Batched `act` for vectorized envs: one forward pass for all envs,
+    /// then sample per row. Returns (action, log_prob, value) per state.
+    pub fn act_batch(
+        &mut self,
+        states: &[Features],
+        deterministic: bool,
+    ) -> Result<Vec<(usize, f32, f32)>> {
+        let n = states.len();
+        let flat: Vec<f32> = states.iter().flat_map(|s| s.iter().copied()).collect();
+        let s = Tensor::from_vec(flat, (n, STATE_DIM), &self.device)?;
+        let logits = self.actor.logits(&s)?;
+        let probs = softmax(&logits, D::Minus1)?.to_vec2::<f32>()?;
+        let values = self.critic.value(&s)?.to_vec1::<f32>()?;
+        let mut out = Vec::with_capacity(n);
+        for (row, value) in probs.iter().zip(values.iter()) {
+            let action = if deterministic {
+                row.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            } else {
+                let mut r = self.rng.random::<f32>();
+                let mut chosen = Action::COUNT - 1;
+                for (i, p) in row.iter().enumerate() {
+                    r -= p;
+                    if r <= 0.0 {
+                        chosen = i;
+                        break;
+                    }
+                }
+                chosen
+            };
+            let log_prob = row[action].max(1e-8).ln();
+            out.push((action, log_prob, *value));
+        }
+        Ok(out)
+    }
+
     /// One PPO update over a collected rollout. Advantages are normalized here.
     pub fn update(
         &mut self,
@@ -367,6 +407,9 @@ pub struct PpoArgs {
     pub timesteps: u64,
     #[arg(long, default_value = "2")]
     pub frame_skip: u32,
+    /// Parallel vector envs (worker threads, lockstep rounds).
+    #[arg(long, default_value = "11")]
+    pub num_envs: usize,
     #[arg(long, default_value = "checkpoints_ppo")]
     pub checkpoint_dir: PathBuf,
     #[arg(long)]
@@ -385,6 +428,7 @@ impl Default for PpoArgs {
             rom: PathBuf::from("kungfu.nes"),
             timesteps: 2_000_000,
             frame_skip: 2,
+            num_envs: 11,
             checkpoint_dir: PathBuf::from("checkpoints_ppo"),
             resume: None,
             cpu: false,
@@ -406,11 +450,113 @@ pub struct PlayPpoArgs {
     pub frame_skip: u32,
     #[arg(long, default_value_t = false)]
     pub cpu: bool,
+    /// Show a window and let the (stochastic) agent play on screen.
+    /// Headless mode uses the greedy action instead.
+    #[arg(long, default_value_t = false)]
+    pub ui: bool,
+    /// Sample actions from the policy instead of greedy argmax
+    /// (matches training conditions; greedy collapses on this agent).
+    #[arg(long, default_value_t = false)]
+    pub stochastic: bool,
 }
 
 // =============================================================================
 // Training / playing
 // =============================================================================
+
+// =============================================================================
+// Vectorized (parallel) env workers for PPO training
+// =============================================================================
+
+enum VecCmd {
+    Reset,
+    Step(Action),
+}
+
+enum VecOut {
+    Reset(Features),
+    Step(crate::env::StepResult),
+}
+
+/// One worker thread owns one `NesEnv` (as in `train_parallel`). Commands are
+/// lockstep rounds from the main thread, so rollouts stay strictly on-policy.
+fn vec_worker(
+    rx: mpsc::Receiver<VecCmd>,
+    tx: mpsc::Sender<VecOut>,
+    rom: PathBuf,
+    env_config: EnvConfig,
+    no_clock: bool,
+) {
+    let mut env = match NesEnv::new(rom, true, env_config, RewardConfig::default()) {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("[vec-env] failed to create env: {e:#}");
+            return;
+        }
+    };
+    env.set_clock_enabled(!no_clock);
+    while let Ok(cmd) = rx.recv() {
+        let out = match cmd {
+            VecCmd::Reset => match env.reset() {
+                Ok(f) => VecOut::Reset(f),
+                Err(e) => {
+                    eprintln!("[vec-env] reset failed: {e:#}");
+                    return;
+                }
+            },
+            VecCmd::Step(action) => {
+                // Absorb non-playing (state-machine) steps inside the worker so
+                // the main thread only ever sees stored, playing transitions.
+                loop {
+                    match env.step(action) {
+                        Ok(r) if r.playing => break VecOut::Step(r),
+                        Ok(r) if r.game_over => {
+                            if let Err(e) = env.reset() {
+                                eprintln!("[vec-env] reset after game over failed: {e:#}");
+                                return;
+                            }
+                            let _ = r;
+                        }
+                        Ok(_) => continue,
+                        Err(e) => {
+                            eprintln!("[vec-env] step failed: {e:#}");
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        if tx.send(out).is_err() {
+            break;
+        }
+    }
+}
+
+fn save_meta(dir: &Path, total_steps: u64, best_ep_return: f64, episode: u64) -> Result<()> {
+    let meta = serde_json::json!({
+        "total_steps": total_steps,
+        "best_ep_return": best_ep_return,
+        "episode": episode,
+    });
+    std::fs::write(
+        dir.join("ppo_meta.json"),
+        serde_json::to_string_pretty(&meta)?,
+    )?;
+    Ok(())
+}
+
+fn load_meta(path: &Path) -> Option<(u64, f64, u64)> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+    Some((
+        v.get("total_steps")?.as_u64()?,
+        // -inf (no episode finished yet) serializes as JSON null.
+        v.get("best_ep_return")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(f64::NEG_INFINITY),
+        v.get("episode")?.as_u64().unwrap_or(0),
+    ))
+}
 
 pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     eprintln!("═══════════════════════════════════════════════════════════");
@@ -419,115 +565,186 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     let device = select_device(args.cpu);
     eprintln!("Device: {:?}", device);
+    let num_envs = args.num_envs.max(1);
+    eprintln!("Vector envs: {num_envs} (parallel worker threads)");
 
     let config = PpoConfig {
         total_timesteps: args.timesteps,
         ..Default::default()
     };
     let mut agent = PpoAgent::new(&device, config.clone())?;
+
+    std::fs::create_dir_all(&args.checkpoint_dir)?;
+    let mut total_steps: u64 = 0;
+    let mut best_ep_return = f64::NEG_INFINITY;
+    let mut episode: u64 = 0;
     if let Some(resume) = &args.resume {
         agent.load(resume)?;
+        // Resume step count from the meta sidecar next to the checkpoint (or
+        // in --checkpoint-dir) so training continues toward --timesteps.
+        // Note: Adam moments are not saved; the optimizer restarts fresh.
+        let meta_path = resume
+            .parent()
+            .map(|p| p.join("ppo_meta.json"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| args.checkpoint_dir.join("ppo_meta.json"));
+        if let Some((ts, best, ep)) = load_meta(&meta_path) {
+            total_steps = ts;
+            best_ep_return = best;
+            episode = ep;
+            eprintln!(
+                "[resume] restored {} steps (episode {}, best {:.1}) from {}",
+                total_steps,
+                episode,
+                best_ep_return,
+                meta_path.display()
+            );
+        } else {
+            eprintln!("[resume] no ppo_meta.json found; step counter restarts at 0");
+        }
     }
 
+    // Spawn vector-env workers and reset them all.
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
         ..Default::default()
     };
-    let mut env = NesEnv::new(args.rom.clone(), true, env_config, RewardConfig::default())?;
-    env.set_clock_enabled(!args.no_clock);
-    env.set_real_time(args.real_time);
+    let mut cmd_txs: Vec<mpsc::Sender<VecCmd>> = Vec::with_capacity(num_envs);
+    let mut out_rxs: Vec<mpsc::Receiver<VecOut>> = Vec::with_capacity(num_envs);
+    let mut handles = Vec::with_capacity(num_envs);
+    for _ in 0..num_envs {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<VecCmd>();
+        let (out_tx, out_rx) = mpsc::channel::<VecOut>();
+        let rom = args.rom.clone();
+        let cfg = EnvConfig {
+            frame_skip: args.frame_skip,
+            sticky_action_prob: env_config.sticky_action_prob,
+            reset_state_machine_max_frames: env_config.reset_state_machine_max_frames,
+            step_state_machine_max_frames: env_config.step_state_machine_max_frames,
+            auto_walk_target_x: env_config.auto_walk_target_x,
+            auto_walk_timeout_frames: env_config.auto_walk_timeout_frames,
+            random_noop_range: env_config.random_noop_range.clone(),
+        };
+        let no_clock = args.no_clock;
+        handles.push(std::thread::spawn(move || {
+            vec_worker(cmd_rx, out_tx, rom, cfg, no_clock)
+        }));
+        cmd_txs.push(cmd_tx);
+        out_rxs.push(out_rx);
+    }
+    let mut states: Vec<Features> = Vec::with_capacity(num_envs);
+    for i in 0..num_envs {
+        cmd_txs[i].send(VecCmd::Reset)?;
+        match out_rxs[i].recv()? {
+            VecOut::Reset(f) => states.push(f),
+            VecOut::Step(_) => anyhow::bail!("vec-env {i} replied Step to Reset"),
+        }
+    }
 
-    std::fs::create_dir_all(&args.checkpoint_dir)?;
-
-    let mut state = env.reset()?;
-    let mut total_steps: u64 = 0;
-    let mut episode: u64 = 0;
-    let mut ep_return = 0.0f64;
-    let mut ep_len: u64 = 0;
-    let mut best_ep_return = f64::NEG_INFINITY;
+    let mut ep_return = vec![0.0f64; num_envs];
+    let mut ep_len = vec![0u64; num_envs];
     let mut recent: VecDeque<f64> = VecDeque::with_capacity(100);
-    let mut last_save: u64 = 0;
+    let mut last_save: u64 = total_steps;
     let t_start = Instant::now();
 
     while total_steps < args.timesteps {
-        let target = config
-            .rollout_len
+        let rollout_target = (config.rollout_len * num_envs)
             .min((args.timesteps - total_steps) as usize);
-        let mut states: Vec<Features> = Vec::with_capacity(target);
-        let mut actions: Vec<i64> = Vec::with_capacity(target);
-        let mut log_probs: Vec<f32> = Vec::with_capacity(target);
-        let mut values: Vec<f32> = Vec::with_capacity(target);
-        let mut rewards: Vec<f32> = Vec::with_capacity(target);
-        let mut dones: Vec<bool> = Vec::with_capacity(target);
+        // Per-env buffers (GAE must never cross env boundaries).
+        let mut buf_states: Vec<Vec<Features>> = vec![Vec::new(); num_envs];
+        let mut buf_actions: Vec<Vec<i64>> = vec![Vec::new(); num_envs];
+        let mut buf_log_probs: Vec<Vec<f32>> = vec![Vec::new(); num_envs];
+        let mut buf_values: Vec<Vec<f32>> = vec![Vec::new(); num_envs];
+        let mut buf_rewards: Vec<Vec<f32>> = vec![Vec::new(); num_envs];
+        let mut buf_dones: Vec<Vec<bool>> = vec![Vec::new(); num_envs];
+        let mut stored: usize = 0;
 
-        while states.len() < target {
-            let (action, log_prob, value) = agent.act(&state, false)?;
-            let result = env.step(Action::from_index(action))?;
-            if !result.playing {
-                // State-machine transition step (e.g. after game over): not
-                // stored, matching the DQN loop's `if result.playing` guard.
-                state = if result.game_over {
-                    env.reset()?
-                } else {
-                    result.state
-                };
-                continue;
+        while stored < rollout_target {
+            let acts = agent.act_batch(&states, false)?;
+            for i in 0..num_envs {
+                cmd_txs[i].send(VecCmd::Step(Action::from_index(acts[i].0)))?;
             }
+            for i in 0..num_envs {
+                let result = match out_rxs[i].recv()? {
+                    VecOut::Step(r) => r,
+                    VecOut::Reset(_) => anyhow::bail!("vec-env {i} replied Reset to Step"),
+                };
+                let (_, log_prob, value) = acts[i];
+                buf_states[i].push(states[i]);
+                buf_actions[i].push(acts[i].0 as i64);
+                buf_log_probs[i].push(log_prob);
+                buf_values[i].push(value);
+                buf_rewards[i].push(result.reward);
+                ep_return[i] += result.reward as f64;
+                ep_len[i] += 1;
+                total_steps += 1;
+                stored += 1;
 
-            states.push(state);
-            actions.push(action as i64);
-            log_probs.push(log_prob);
-            values.push(value);
-            rewards.push(result.reward);
-            ep_return += result.reward as f64;
-            ep_len += 1;
-            total_steps += 1;
-            state = result.state;
-
-            let done = result.done || ep_len >= 10_000;
-            dones.push(done);
-            if done {
-                episode += 1;
-                recent.push_back(ep_return);
-                if recent.len() > 100 {
-                    recent.pop_front();
-                }
-                if ep_return > best_ep_return {
-                    best_ep_return = ep_return;
-                    agent.save(&args.checkpoint_dir.join("ppo_best.safetensors"))?;
-                }
-                ep_return = 0.0;
-                ep_len = 0;
-                if result.game_over || result.done {
-                    state = env.reset()?;
+                let done = result.done || ep_len[i] >= 10_000;
+                buf_dones[i].push(done);
+                if done {
+                    episode += 1;
+                    recent.push_back(ep_return[i]);
+                    if recent.len() > 100 {
+                        recent.pop_front();
+                    }
+                    if ep_return[i] > best_ep_return {
+                        best_ep_return = ep_return[i];
+                        agent.save(&args.checkpoint_dir.join("ppo_best.safetensors"))?;
+                    }
+                    ep_return[i] = 0.0;
+                    ep_len[i] = 0;
+                    cmd_txs[i].send(VecCmd::Reset)?;
+                    match out_rxs[i].recv()? {
+                        VecOut::Reset(f) => states[i] = f,
+                        VecOut::Step(_) => anyhow::bail!("vec-env {i} replied Step to Reset"),
+                    }
+                } else {
+                    states[i] = result.state;
                 }
             }
         }
 
-        let last_value = if *dones.last().unwrap_or(&false) {
-            0.0
-        } else {
-            agent.value(&state)?
-        };
-        let (advantages, returns) = compute_gae(
-            &rewards,
-            &values,
-            &dones,
-            last_value,
-            config.gamma,
-            config.gae_lambda,
-        );
+        // Per-env GAE, then concatenate env-major for the update.
+        let mut all_states: Vec<Features> = Vec::with_capacity(stored);
+        let mut all_actions: Vec<i64> = Vec::with_capacity(stored);
+        let mut all_log_probs: Vec<f32> = Vec::with_capacity(stored);
+        let mut all_advantages: Vec<f32> = Vec::with_capacity(stored);
+        let mut all_returns: Vec<f32> = Vec::with_capacity(stored);
+        for i in 0..num_envs {
+            if buf_rewards[i].is_empty() {
+                continue;
+            }
+            let last_value = if *buf_dones[i].last().unwrap_or(&false) {
+                0.0
+            } else {
+                agent.value(&states[i])?
+            };
+            let (adv, ret) = compute_gae(
+                &buf_rewards[i],
+                &buf_values[i],
+                &buf_dones[i],
+                last_value,
+                config.gamma,
+                config.gae_lambda,
+            );
+            all_states.extend(buf_states[i].iter().copied());
+            all_actions.extend(buf_actions[i].iter().copied());
+            all_log_probs.extend(buf_log_probs[i].iter().copied());
+            all_advantages.extend(adv);
+            all_returns.extend(ret);
+        }
 
-        let n = states.len();
+        let n = all_states.len();
         let mut states_flat = Vec::with_capacity(n * STATE_DIM);
-        for s in &states {
+        for s in &all_states {
             states_flat.extend_from_slice(s);
         }
         let states_t = Tensor::from_vec(states_flat, (n, STATE_DIM), &device)?;
-        let actions_t = Tensor::from_vec(actions, (n,), &device)?;
-        let old_lp_t = Tensor::from_vec(log_probs, (n,), &device)?;
-        let adv_t = Tensor::from_vec(advantages, (n,), &device)?;
-        let ret_t = Tensor::from_vec(returns, (n,), &device)?;
+        let actions_t = Tensor::from_vec(all_actions, (n,), &device)?;
+        let old_lp_t = Tensor::from_vec(all_log_probs, (n,), &device)?;
+        let adv_t = Tensor::from_vec(all_advantages, (n,), &device)?;
+        let ret_t = Tensor::from_vec(all_returns, (n,), &device)?;
 
         let stats = agent.update(&states_t, &actions_t, &old_lp_t, &adv_t, &ret_t)?;
 
@@ -537,12 +754,13 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
             .optimizer
             .set_learning_rate(config.lr * (1.0 - 0.9 * progress));
 
-        if total_steps - last_save >= 100_000 {
+        if total_steps.saturating_sub(last_save) >= 100_000 {
             agent.save(
                 &args
                     .checkpoint_dir
                     .join(format!("ppo_step_{total_steps}.safetensors")),
             )?;
+            save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
             last_save = total_steps;
         }
 
@@ -560,10 +778,18 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     }
 
     agent.save(&args.checkpoint_dir.join("ppo_final.safetensors"))?;
+    save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
     eprintln!(
         "\n✅ PPO training complete. {total_steps} steps in {:.1}s",
         t_start.elapsed().as_secs_f64()
     );
+
+    // Dropping the senders ends the worker loops.
+    drop(cmd_txs);
+    drop(out_rxs);
+    for h in handles {
+        let _ = h.join();
+    }
     Ok(())
 }
 
@@ -581,7 +807,28 @@ pub fn play_ppo(args: &PlayPpoArgs) -> Result<()> {
         sticky_action_prob: 0.0,
         ..Default::default()
     };
-    let mut env = NesEnv::new(args.rom.clone(), true, env_config, RewardConfig::default())?;
+    let mut env = NesEnv::new(args.rom.clone(), !args.ui, env_config, RewardConfig::default())?;
+    if args.ui {
+        env.set_real_time(true);
+    }
+    let mut window = if args.ui {
+        let mut w = minifb::Window::new(
+            "Kung Fu — PPO agent playing",
+            256,
+            240,
+            minifb::WindowOptions {
+                resize: true,
+                scale: minifb::Scale::X2,
+                ..Default::default()
+            },
+        )?;
+        w.set_target_fps(60);
+        Some(w)
+    } else {
+        None
+    };
+    let mut buf = vec![0u32; 256 * 240];
+    let mut closed = false;
 
     for ep in 0..args.episodes.max(1) {
         let mut state = env.reset()?;
@@ -593,7 +840,9 @@ pub fn play_ppo(args: &PlayPpoArgs) -> Result<()> {
         let mut prev_kills = env.prev_state.kill_count;
 
         loop {
-            let (action, _, _) = agent.act(&state, true)?;
+            // UI/stochastic mode samples from the policy (greedy argmax
+            // collapses on this agent); plain headless eval keeps greedy.
+            let (action, _, _) = agent.act(&state, !(args.ui || args.stochastic))?;
             let result = env.step(Action::from_index(action))?;
             if result.playing {
                 total_reward += result.reward as f64;
@@ -607,6 +856,20 @@ pub fn play_ppo(args: &PlayPpoArgs) -> Result<()> {
                 prev_score = result.score;
             }
             state = result.state;
+            if let Some(w) = window.as_mut() {
+                if !w.is_open() {
+                    closed = true;
+                    break;
+                }
+                let fb = env.frame_buffer().to_vec();
+                for (dst, src) in buf.iter_mut().zip(fb.chunks_exact(4)) {
+                    *dst = ((src[0] as u32) << 16) | ((src[1] as u32) << 8) | (src[2] as u32);
+                }
+                if w.update_with_buffer(&buf, 256, 240).is_err() {
+                    closed = true;
+                    break;
+                }
+            }
             if result.done || steps > 10_000 {
                 break;
             }
@@ -615,6 +878,9 @@ pub fn play_ppo(args: &PlayPpoArgs) -> Result<()> {
             "Episode {}: reward={total_reward:.1}, steps={steps}, score={ep_score}, kills={ep_kills}",
             ep + 1
         );
+        if closed {
+            break;
+        }
     }
     Ok(())
 }
@@ -674,6 +940,8 @@ mod tests {
         let args = PpoArgs::default();
         assert_eq!(args.rom, PathBuf::from("kungfu.nes"));
         assert_eq!(args.frame_skip, 2);
+        assert_eq!(args.num_envs, 11);
+        assert_eq!(args.timesteps, 2_000_000);
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
     }
 }

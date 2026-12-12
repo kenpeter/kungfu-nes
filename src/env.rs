@@ -25,6 +25,7 @@ pub struct RewardConfig {
     pub max_valid_movement_delta: i32,
     pub floor_completion_bonus: f64,
     pub boss_damage_multiplier: f64,
+    pub knife_dodge_bonus: f64,
     pub time_penalty: f64,
     pub death_penalty: f64,
     pub max_energy_drop: u8,
@@ -44,7 +45,17 @@ impl Default for RewardConfig {
             max_movement_delta: 128,
             max_valid_movement_delta: 15,
             floor_completion_bonus: 20.0,
-            boss_damage_multiplier: 2.0,
+            // Raised from 2.0 after the 2M-step run: the agent learned to
+            // run past/away from bosses instead of fighting them (mean
+            // |boss dx| ~40px, boss HP 48->22 over 1.5k boss frames, floor 1
+            // never cleared). Stronger per-hit boss reward makes engaging
+            // the boss clearly worth more than avoiding him.
+            boss_damage_multiplier: 6.0,
+            // Bonus for jumping over a low inbound knife (see
+            // `knife_jump_dodge_reward`). Without it the policy never jumps:
+            // measured jump response to low knives was 1.8% vs 76.5% correct
+            // crouch response to high knives.
+            knife_dodge_bonus: 4.0,
             time_penalty: -0.002,
             death_penalty: -75.0,
             max_energy_drop: 4,
@@ -316,6 +327,7 @@ pub struct GameState {
     pub enemy_type: [u8; 4],
     pub enemy_facing: [u8; 4],
     pub enemy_active: [bool; 4],
+    pub enemy_pose: [u8; 4],
     pub enemy_energy: [u8; 4],
     pub enemy_attack: [u8; 4],
     pub knife_x: [u8; 4],
@@ -341,6 +353,7 @@ pub struct RewardBreakdown {
     pub movement: f64,
     pub floor: f64,
     pub boss: f64,
+    pub dodge: f64,
     pub time: f64,
     pub death: f64,
 }
@@ -433,6 +446,7 @@ impl GameState {
             facing: f32,
             energy: f32,
             attack: f32,
+            pose: f32,
         }
 
         let mut enemies: [EnemyFeatures; 4] = [EnemyFeatures {
@@ -444,6 +458,7 @@ impl GameState {
             facing: 0.0,
             energy: 0.0,
             attack: 0.0,
+            pose: 0.0,
         }; 4];
         for (i, enemy_slot) in enemies.iter_mut().enumerate() {
             // Gate on the per-floor spawn table: a slot whose type cannot
@@ -486,6 +501,7 @@ impl GameState {
                     facing,
                     energy,
                     attack,
+                    pose: self.enemy_pose[i] as f32 / 255.0,
                 };
             }
         }
@@ -512,6 +528,8 @@ impl GameState {
             f[idx] = enemy.energy;
             idx += 1;
             f[idx] = enemy.attack;
+            idx += 1;
+            f[idx] = enemy.pose;
             idx += 1;
         }
 
@@ -630,6 +648,12 @@ impl GameState {
         };
         f[idx] = shrug as f32 / 4.0;
         idx += 1;
+        f[idx] = (self.player_lives.min(5) as f32) / 5.0;
+        idx += 1;
+        f[idx] = self.kill_count as f32 / 255.0;
+        idx += 1;
+        f[idx] = (self.score.min(999_999) as f32) / 999_999.0;
+        idx += 1;
 
         debug_assert_eq!(
             idx, STATE_DIM,
@@ -649,6 +673,72 @@ impl GameState {
         let signed_x = if x >= 0x80 { x - 256 } else { x };
         (self.page as i32) * 256 + signed_x
     }
+}
+
+fn wrap_dx(a: u8, b: u8) -> i32 {
+    let mut d = a as i32 - b as i32;
+    if d > 128 {
+        d -= 256;
+    } else if d < -128 {
+        d += 256;
+    }
+    d
+}
+
+/// Reward for jumping over a *low* inbound knife without taking damage.
+/// Knife throwers throw high (crouch to duck — already learned, 76.5%) and
+/// low (must jump — measured jump response was only 1.8%). A knife counts as
+/// dodged when it was inbound within 24px in `prev`, crosses the player's
+/// plane (or deactivates) in `cur`, the player is airborne (player_state low
+/// nibble 4/5 = jump stance), and HP did not drop this frame.
+fn knife_jump_dodge_reward(prev: &GameState, cur: &GameState, bonus: f64) -> f64 {
+    if bonus == 0.0
+        || prev.player_hp == 0xFF
+        || cur.player_hp == 0xFF
+        || cur.player_hp < prev.player_hp
+    {
+        return 0.0;
+    }
+    let jumping = matches!(prev.player_state & 0x0F, 4 | 5)
+        || matches!(cur.player_state & 0x0F, 4 | 5);
+    if !jumping {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for i in 0..4 {
+        if !prev.knife_active[i] {
+            continue;
+        }
+        let dy = prev.knife_y[i] as i32 - prev.player_y as i32;
+        if dy < -15 {
+            continue; // high knife: crouch response, not jump
+        }
+        let pdx = wrap_dx(prev.knife_x[i], prev.player_x);
+        // knife_facing: 1 = moving right, 0 = moving left. Inbound means
+        // moving toward the player's x.
+        let inbound = (prev.knife_facing[i] == 0 && pdx > 0)
+            || (prev.knife_facing[i] == 1 && pdx < 0);
+        if !inbound || pdx.abs() > 48 {
+            continue;
+        }
+        // Dense shaping: every airborne frame near an inbound low knife
+        // earns a fraction. The crossing-only bonus fired ~once per 40k
+        // steps (agent rarely jumps), giving no usable gradient; this
+        // rewards jump-kicks/jumps the agent already occasionally does.
+        total += bonus * 0.125;
+        if pdx.abs() <= 24 {
+            let crossed = if !cur.knife_active[i] {
+                true
+            } else {
+                let cdx = wrap_dx(cur.knife_x[i], cur.player_x);
+                (pdx > 0 && cdx <= 0) || (pdx < 0 && cdx >= 0)
+            };
+            if crossed {
+                total += bonus;
+            }
+        }
+    }
+    total
 }
 
 // =============================================================================
@@ -1033,6 +1123,7 @@ impl NesEnv {
             state.enemy_type[i] = self.peek(ram::ENEMY_TYPE[i]);
             state.enemy_facing[i] = self.peek(ram::ENEMY_FACING[i]);
             let pose = self.peek(ram::ENEMY_POSE[i]);
+            state.enemy_pose[i] = pose;
             state.enemy_active[i] = pose != 0 && pose != 0x7F;
             state.enemy_energy[i] = self.peek(ram::ENEMY_ENERGY[i]);
             state.enemy_attack[i] = self.peek(ram::ENEMY_ATTACK[i]);
@@ -1379,6 +1470,8 @@ impl NesEnv {
             boss_reward += boss_delta as f64 * rc.boss_damage_multiplier;
         }
 
+        let dodge_reward = knife_jump_dodge_reward(prev, cur, rc.knife_dodge_bonus);
+
         reward += rc.time_penalty;
 
         if cur.page < self.min_page_reached && cur.page > 0 {
@@ -1386,7 +1479,13 @@ impl NesEnv {
         }
 
         reward +=
-            energy_reward + score_reward + hp_penalty + movement_reward + floor_bonus + boss_reward;
+            energy_reward
+                + score_reward
+                + hp_penalty
+                + movement_reward
+                + floor_bonus
+                + boss_reward
+                + dodge_reward;
 
         if self.reward_debug {
             let scale = rc.reward_scale;
@@ -1396,6 +1495,7 @@ impl NesEnv {
             self.reward_breakdown.movement += movement_reward * scale;
             self.reward_breakdown.floor += floor_bonus * scale;
             self.reward_breakdown.boss += boss_reward * scale;
+            self.reward_breakdown.dodge += dodge_reward * scale;
             self.reward_breakdown.time += rc.time_penalty * scale;
         }
 
@@ -1478,5 +1578,62 @@ mod tests {
         assert_eq!(falling_on_f2[15], 1.0);
         assert_eq!(falling_on_f2[18 + 5], 1.0, "type 16 -> class 5");
         assert_eq!(falling_on_f2[18 + 7], 0.0, "must not clamp to class 7");
+    }
+
+    #[test]
+    fn features_include_lives_kill_score_and_enemy_pose() {
+        let mut s = state_with_enemy(0, ram::ENEMY_GRIPPER);
+        s.player_lives = 3;
+        s.kill_count = 51;
+        s.score = 499_999;
+        s.enemy_pose = [128, 0, 0, 0];
+        let f = s.to_features();
+        assert!((f[STATE_DIM - 3] - 0.6).abs() < 1e-6, "lives/5");
+        assert!((f[STATE_DIM - 2] - 0.2).abs() < 1e-6, "kills/255");
+        assert!((f[STATE_DIM - 1] - 0.5).abs() < 1e-3, "score/999999");
+        // Enemy block (starts 15, 15-wide now): pose is the last field of
+        // the slot containing the sole active enemy (sorted first).
+        assert!((f[15 + 14] - 128.0 / 255.0).abs() < 1e-6, "raw enemy pose");
+    }
+
+    fn knife_state(player_state: u8, knife_y: u8, knife_x: u8, knife_active: bool, hp: u8) -> GameState {
+        let mut s = GameState::default();
+        s.player_x = 100;
+        s.player_y = 200;
+        s.player_state = player_state;
+        s.player_hp = hp;
+        s.knife_active = [knife_active, false, false, false];
+        s.knife_x = [knife_x, 0, 0, 0];
+        s.knife_y = [knife_y, 0, 0, 0];
+        s.knife_facing = [0, 0, 0, 0]; // moving left, spawned right of player
+        s
+    }
+
+    #[test]
+    fn jump_dodge_reward_only_for_low_knife_crossing_while_airborne() {
+        // Low knife (y == player y) inbound from the right, crosses plane.
+        let prev = knife_state(5, 200, 112, true, 48); // right-jump stance
+        let cur = knife_state(5, 200, 98, true, 48);
+        // Dense term (0.5, within 48px inbound) + crossing bonus (4.0).
+        assert_eq!(knife_jump_dodge_reward(&prev, &cur, 4.0), 4.5);
+
+        // Dense term only: airborne near inbound low knife, no crossing yet.
+        let prev_far = knife_state(5, 200, 140, true, 48);
+        let cur_far = knife_state(5, 200, 136, true, 48);
+        assert_eq!(knife_jump_dodge_reward(&prev_far, &cur_far, 4.0), 0.5);
+
+        // Same crossing but crouching (stance 2): no bonus.
+        let prev_c = knife_state(3, 200, 112, true, 48);
+        let cur_c = knife_state(3, 200, 98, true, 48);
+        assert_eq!(knife_jump_dodge_reward(&prev_c, &cur_c, 4.0), 0.0);
+
+        // High knife (40px above): jump bonus does not apply.
+        let prev_h = knife_state(5, 160, 112, true, 48);
+        let cur_h = knife_state(5, 160, 98, true, 48);
+        assert_eq!(knife_jump_dodge_reward(&prev_h, &cur_h, 4.0), 0.0);
+
+        // Got hit during the crossing: no bonus.
+        let cur_hit = knife_state(5, 200, 98, true, 44);
+        assert_eq!(knife_jump_dodge_reward(&prev, &cur_hit, 4.0), 0.0);
     }
 }

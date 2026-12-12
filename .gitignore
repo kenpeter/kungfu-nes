@@ -4,3 +4,5 @@ checkpoints_ppo/
 saved_checkpoints/
 *.log
 old_checkpoints/
+checkpoints_jump/
+.opencode
