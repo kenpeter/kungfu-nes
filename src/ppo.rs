@@ -57,45 +57,77 @@ impl Default for PpoConfig {
     }
 }
 
-/// Attention layer: computes scaled dot-product attention.
-/// Input: [batch, seq_len, hidden_dim]
-/// Output: [batch, seq_len, hidden_dim]
+/// Number of attention heads used by both the actor and the critic.
+pub const NUM_ATTENTION_HEADS: usize = 2;
+
+/// Multi-head scaled dot-product attention over a flat activation vector.
+///
+/// Input/output are 2D, `[batch, hidden]`: Q/K/V are projected and reshaped
+/// to `[batch, num_heads, head_dim]`, treating each head's subspace as a
+/// token, so with 2 heads the attention matrix is `[batch, 2, 2]` and heads
+/// mix each other's features. A residual connection (`x + attn(x)`) plus a
+/// zero-initialized output projection make the block an exact identity at
+/// initialization, so it can be inserted into a checkpoint trained without
+/// attention without disturbing the existing policy.
 pub struct AttentionLayer {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
     out_proj: Linear,
+    num_heads: usize,
+    head_dim: usize,
     scale: f64,
 }
 
 impl AttentionLayer {
     pub fn new(vs: VarBuilder, hidden_size: usize, num_heads: usize) -> Result<Self> {
+        anyhow::ensure!(num_heads > 0, "num_heads must be > 0");
+        anyhow::ensure!(
+            hidden_size % num_heads == 0,
+            "hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads})"
+        );
         let head_dim = hidden_size / num_heads;
         let scale = (head_dim as f64).sqrt();
+        // Zero-init the output projection: the block starts as the identity
+        // (residual passthrough) and the attention branch grows from there.
+        let out_vs = vs.pp("out");
+        let out_weight = out_vs.get_with_hints(
+            (hidden_size, hidden_size),
+            "weight",
+            candle_nn::Init::Const(0.0),
+        )?;
+        let out_bias = out_vs.get_with_hints(
+            hidden_size,
+            "bias",
+            candle_nn::Init::Const(0.0),
+        )?;
         Ok(Self {
             q_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("q"))?,
             k_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("k"))?,
             v_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("v"))?,
-            out_proj: candle_nn::linear(hidden_size, hidden_size, vs.pp("out"))?,
+            out_proj: Linear::new(out_weight, Some(out_bias)),
+            num_heads,
+            head_dim,
             scale,
         })
     }
 
-    /// Forward pass for a single time step (seq_len=1)
-    /// For sequential processing, would need QKV reshaping
+    /// Forward pass: `[batch, hidden] -> [batch, num_heads, head_dim]` per
+    /// head, `softmax(QK^T / sqrt(d_k)) V`, concat heads, output projection,
+    /// plus the residual `x`.
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let q = self.q_proj.forward(x)?;
-        let k = self.k_proj.forward(x)?;
-        let v = self.v_proj.forward(x)?;
+        let batch = x.dims()[0];
+        let to_heads = |t: Tensor| t.reshape((batch, self.num_heads, self.head_dim));
+        let q = to_heads(self.q_proj.forward(x)?)?;
+        let k = to_heads(self.k_proj.forward(x)?)?;
+        let v = to_heads(self.v_proj.forward(x)?)?;
 
-        // Scaled dot-product attention: attn = softmax(QK^T / sqrt(d_k)) V
-        let attn_scores = q.matmul(&k.transpose(1, 2)?)? / self.scale;
-        // Unwrap the Result<Tensor> to get &Tensor for softmax
-        let attn_scores: &Tensor = &attn_scores?;
-        let attn_weights = softmax(attn_scores, D::Minus1)?;
-        let out = attn_weights.matmul(&v)?;
+        let attn_scores = (q.matmul(&k.transpose(1, 2)?)? / self.scale)?;
+        let attn_weights = softmax(&attn_scores, D::Minus1)?;
+        let out = attn_weights.matmul(&v)?.reshape((batch, self.num_heads * self.head_dim))?;
 
-        self.out_proj.forward(&out)
+        let out = self.out_proj.forward(&out)?;
+        x.broadcast_add(&out)
     }
 }
 
@@ -109,38 +141,26 @@ impl Default for AttentionLayer {
 /// Actor: state -> action logits.
 pub struct Actor {
     fc1: Linear,
-    attention: Option<AttentionLayer>,
+    attention: AttentionLayer,
     fc2: Linear,
     fc3: Linear,
 }
 
 impl Actor {
-    pub fn new(vs: VarBuilder, hidden: usize, use_attention: bool) -> Result<Self> {
+    pub fn new(vs: VarBuilder, hidden: usize, num_heads: usize) -> Result<Self> {
         Ok(Self {
             fc1: candle_nn::linear(STATE_DIM, hidden, vs.pp("actor_fc1"))?,
-            attention: if use_attention {
-                // We'll initialize later; for now None
-                None
-            } else {
-                None
-            },
+            attention: AttentionLayer::new(vs.pp("attention"), hidden, num_heads)?,
             fc2: candle_nn::linear(hidden, hidden, vs.pp("actor_fc2"))?,
             fc3: candle_nn::linear(hidden, Action::COUNT, vs.pp("actor_fc3"))?,
         })
     }
 
-    /// Forward pass with optional attention
-    /// Flow: state -> f1 -> ReLU -> (attention) -> f2 -> ReLU -> f3 -> logits
+    /// Forward pass with attention
+    /// Flow: state -> f1 -> ReLU -> attention -> f2 -> ReLU -> f3 -> logits
     pub fn logits(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let h = self.fc1.forward(x)?.relu()?;
-
-        // Optional attention layer
-        let h = if let Some(attn) = &self.attention {
-            attn.forward(&h)?
-        } else {
-            h
-        };
-
+        let h = self.attention.forward(&h)?;
         let h = self.fc2.forward(&h)?.relu()?;
         self.fc3.forward(&h)
     }
@@ -149,14 +169,16 @@ impl Actor {
 /// Critic: state -> state value, shape (batch,).
 pub struct Critic {
     fc1: Linear,
+    attention: AttentionLayer,
     fc2: Linear,
     fc3: Linear,
 }
 
 impl Critic {
-    pub fn new(vs: VarBuilder, hidden: usize) -> Result<Self> {
+    pub fn new(vs: VarBuilder, hidden: usize, num_heads: usize) -> Result<Self> {
         Ok(Self {
             fc1: candle_nn::linear(STATE_DIM, hidden, vs.pp("critic_fc1"))?,
+            attention: AttentionLayer::new(vs.pp("critic_attention"), hidden, num_heads)?,
             fc2: candle_nn::linear(hidden, hidden, vs.pp("critic_fc2"))?,
             fc3: candle_nn::linear(hidden, 1, vs.pp("critic_fc3"))?,
         })
@@ -164,6 +186,7 @@ impl Critic {
 
     pub fn value(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let h = self.fc1.forward(x)?.relu()?;
+        let h = self.attention.forward(&h)?;
         let h = self.fc2.forward(&h)?.relu()?;
         self.fc3.forward(&h)?.squeeze(D::Minus1)
     }
@@ -214,8 +237,8 @@ impl PpoAgent {
         let varmap = VarMap::new();
         let actor_vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
         let critic_vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
-        let actor = Actor::new(actor_vb, config.hidden_size, false)?;
-        let critic = Critic::new(critic_vb, config.hidden_size)?;
+        let actor = Actor::new(actor_vb, config.hidden_size, NUM_ATTENTION_HEADS)?;
+        let critic = Critic::new(critic_vb, config.hidden_size, NUM_ATTENTION_HEADS)?;
         let optimizer = AdamW::new(
             varmap.all_vars(),
             ParamsAdamW {
@@ -241,9 +264,35 @@ impl PpoAgent {
         Ok(())
     }
 
+    /// Load weights from a checkpoint, tolerating variables that are absent
+    /// from the file (e.g. the attention layers, which did not exist in
+    /// checkpoints saved before they were added). Absent variables keep
+    /// their fresh initialization; present variables must match shape.
     pub fn load(&mut self, path: &Path) -> Result<()> {
-        self.varmap.load(path)?;
-        eprintln!("📂 PPO model loaded from {}", path.display());
+        let tensors = candle_core::safetensors::load(path, &self.device)?;
+        let (mut loaded, mut fresh) = (0usize, Vec::new());
+        {
+            let mut data = self.varmap.data().lock().unwrap();
+            for (name, var) in data.iter_mut() {
+                match tensors.get(name) {
+                    Some(t) => {
+                        var.set(t)?;
+                        loaded += 1;
+                    }
+                    None => fresh.push(name.clone()),
+                }
+            }
+        }
+        if fresh.is_empty() {
+            eprintln!("📂 PPO model loaded from {}", path.display());
+        } else {
+            eprintln!(
+                "📂 PPO model loaded from {} ({loaded} vars; {} kept at fresh init: {})",
+                path.display(),
+                fresh.len(),
+                fresh.join(", ")
+            );
+        }
         Ok(())
     }
 
@@ -1002,12 +1051,66 @@ mod tests {
     }
 
     #[test]
+    fn attention_two_heads_preserves_shape_and_is_finite() {
+        assert_eq!(NUM_ATTENTION_HEADS, 2);
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vs = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let attn = AttentionLayer::new(vs, 256, NUM_ATTENTION_HEADS).unwrap();
+        let x = Tensor::randn(0f32, 1f32, (4, 256), &device).unwrap();
+        let out = attn.forward(&x).unwrap();
+        assert_eq!(out.dims(), &[4, 256]);
+        // Zero-init output projection => identity at initialization.
+        let diff = (out.clone() - &x).unwrap().sqr().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(diff < 1e-10, "fresh attention layer should be identity, diff={diff}");
+        assert!(out.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn attention_rejects_hidden_not_divisible_by_heads() {
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vs = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        assert!(AttentionLayer::new(vs, 255, NUM_ATTENTION_HEADS).is_err());
+    }
+
+    #[test]
+    fn load_tolerates_checkpoint_without_attention_weights() {
+        // Simulate a pre-attention checkpoint: save a fresh agent, strip every
+        // attention tensor, and check the partial file still loads and acts.
+        let device = Device::Cpu;
+        let agent = PpoAgent::new(&device, PpoConfig::default()).unwrap();
+        let dir = std::env::temp_dir();
+        let full = dir.join(format!("ppo_test_full_{}.safetensors", std::process::id()));
+        let partial = dir.join(format!("ppo_test_partial_{}.safetensors", std::process::id()));
+        agent.save(&full).unwrap();
+
+        let tensors = candle_core::safetensors::load(&full, &device).unwrap();
+        assert!(tensors.keys().any(|k| k.contains("attention")));
+        let stripped: std::collections::HashMap<String, Tensor> = tensors
+            .into_iter()
+            .filter(|(k, _)| !k.contains("attention"))
+            .collect();
+        candle_core::safetensors::save(&stripped, &partial).unwrap();
+
+        let mut fresh = PpoAgent::new(&device, PpoConfig::default()).unwrap();
+        fresh.load(&partial).unwrap();
+        let state: Features = [0.0; STATE_DIM];
+        let (action, _, value) = fresh.act(&state, true).unwrap();
+        assert!(action < Action::COUNT);
+        assert!(value.is_finite());
+
+        let _ = std::fs::remove_file(&full);
+        let _ = std::fs::remove_file(&partial);
+    }
+
+    #[test]
     fn ppo_args_default_is_ppo_on_kungfu() {
         let args = PpoArgs::default();
         assert_eq!(args.rom, PathBuf::from("kungfu.nes"));
         assert_eq!(args.frame_skip, 2);
         assert_eq!(args.num_envs, 11);
-        assert_eq!(args.timesteps, 2_000_000);
+        assert_eq!(args.timesteps, 60_000_000);
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
     }
 }

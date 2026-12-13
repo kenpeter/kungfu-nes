@@ -55,7 +55,7 @@ impl Default for RewardConfig {
             // `knife_jump_dodge_reward`). Without it the policy never jumps:
             // measured jump response to low knives was 1.8% vs 76.5% correct
             // crouch response to high knives.
-            knife_dodge_bonus: 4.0,
+            knife_dodge_bonus: 2.0,
             time_penalty: -0.002,
             death_penalty: -75.0,
             max_energy_drop: 4,
