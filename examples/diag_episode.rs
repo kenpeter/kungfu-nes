@@ -55,7 +55,7 @@ fn main() -> Result<()> {
     let mut start_floor = 0u8;
     for arg in args {
         match arg.as_str() {
-            "stochastic" | "left" | "noop" | "bot" => policy = arg,
+            "stochastic" | "left" | "right" | "noop" | "bot" => policy = arg,
             _ => {
                 if let Ok(n) = arg.parse::<u8>() {
                     start_floor = n;
@@ -103,6 +103,7 @@ fn main() -> Result<()> {
     loop {
         let action = match policy.as_str() {
             "left" => Action::Left,
+            "right" => Action::Right,
             "noop" => Action::Noop,
             "bot" => bot(&env, steps),
             _ => {

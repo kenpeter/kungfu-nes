@@ -1120,6 +1120,22 @@ mod tests {
     }
 
     #[test]
+    fn start_floor_cli_parses_for_train_and_play() {
+        let train = PpoArgs::try_parse_from(["kungfu-rl", "--start-floor", "4"]).unwrap();
+        assert_eq!(train.start_floor, 4);
+        let play = PlayPpoArgs::try_parse_from([
+            "kungfu-rl",
+            "--model",
+            "m.safetensors",
+            "--start-floor",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(play.start_floor, 2);
+        assert_eq!(PlayPpoArgs::try_parse_from(["kungfu-rl", "--model", "m.safetensors"]).unwrap().start_floor, 0);
+    }
+
+    #[test]
     fn ppo_args_default_is_ppo_on_kungfu() {
         let args = PpoArgs::default();
         assert_eq!(args.rom, PathBuf::from("kungfu.nes"));

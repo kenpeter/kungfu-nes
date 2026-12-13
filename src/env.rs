@@ -1592,6 +1592,75 @@ mod tests {
     }
 
     #[test]
+    fn any_floor_starts_episode_without_traversing_previous_floors() {
+        // For every game floor 1..=5: reset() must hand back an episode
+        // already on that floor (fresh score = nothing played through),
+        // the start-floor poke must stick (not be overwritten by the
+        // game's internal floor counter), and that floor's enemy roster
+        // must spawn without visiting any earlier floor.
+        for game_floor in 1..=5u8 {
+            let byte = game_floor - 1;
+            let cfg = EnvConfig {
+                frame_skip: 2,
+                sticky_action_prob: 0.0,
+                start_floor: game_floor,
+                ..Default::default()
+            };
+            let mut env = NesEnv::new(
+                PathBuf::from("kungfu.nes"),
+                true,
+                cfg,
+                RewardConfig::default(),
+            )
+            .unwrap();
+            env.reset().unwrap();
+            assert_eq!(env.prev_state.floor, byte, "game floor {game_floor}");
+            assert_eq!(env.prev_state.score, 0, "game floor {game_floor}");
+            assert!(env.prev_state.player_hp != 0xFF && env.prev_state.player_hp > 0);
+
+            let progress = if byte.is_multiple_of(2) {
+                Action::Left
+            } else {
+                Action::Right
+            };
+            let mut seen_expected = false;
+            for _ in 0..600 {
+                let r = env.step(progress).unwrap();
+                if r.game_over {
+                    break;
+                }
+                // Death: the game's internal respawn returns to floor 1.
+                // Training workers respond by calling reset(), which
+                // re-applies the start-floor poke — mirror that here.
+                if r.done {
+                    env.reset().unwrap();
+                    continue;
+                }
+                // Death/respawn transitions run the internal state machine
+                // with transient RAM (floor byte reads 0 mid-countdown);
+                // only gameplay frames prove where the episode is playing.
+                if !r.playing {
+                    continue;
+                }
+                let s = &env.prev_state;
+                assert!(
+                    s.floor == byte || s.floor == byte + 1,
+                    "floor byte {} escaped start floor {game_floor}",
+                    s.floor
+                );
+                if s.floor == byte {
+                    seen_expected |= s
+                        .enemy_active
+                        .iter()
+                        .zip(s.enemy_type)
+                        .any(|(a, t)| *a && ram::is_expected_enemy_type(byte, t));
+                }
+            }
+            assert!(seen_expected, "no game-floor-{game_floor} enemies spawned");
+        }
+    }
+
+    #[test]
     fn falling_types_do_not_collapse_to_class_7() {
         assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_A), Some(3));
         assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_B), Some(4));
