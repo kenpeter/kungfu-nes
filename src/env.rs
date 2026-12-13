@@ -1660,6 +1660,59 @@ mod tests {
         }
     }
 
+    /// Curriculum proof: on ONE env instance, stages 2→3→4→5 each begin
+    /// clean (score 0) on their own floor by only changing
+    /// `env_config.start_floor` and resetting — no earlier floor is played
+    /// between stages. Mirrors examples/curriculum_check.rs.
+    #[test]
+    fn curriculum_progresses_floor_by_floor_on_same_env() {
+        let cfg = EnvConfig {
+            frame_skip: 2,
+            sticky_action_prob: 0.0,
+            start_floor: 2,
+            ..Default::default()
+        };
+        let mut env =
+            NesEnv::new(PathBuf::from("kungfu.nes"), true, cfg, RewardConfig::default()).unwrap();
+
+        for game_floor in 2..=5u8 {
+            let byte = game_floor - 1;
+            env.env_config.start_floor = game_floor;
+            env.reset().unwrap();
+            assert_eq!(env.prev_state.floor, byte, "stage floor {game_floor}");
+            assert_eq!(env.prev_state.score, 0, "stage floor {game_floor} must start clean");
+
+            let progress = if byte.is_multiple_of(2) {
+                Action::Left
+            } else {
+                Action::Right
+            };
+            for _ in 0..150 {
+                let r = env.step(progress).unwrap();
+                if r.game_over {
+                    break;
+                }
+                if r.done {
+                    env.reset().unwrap(); // re-applies this stage's floor
+                    continue;
+                }
+                if r.playing {
+                    assert!(
+                        env.prev_state.floor == byte || env.prev_state.floor == byte + 1,
+                        "stage {game_floor} escaped to byte {}",
+                        env.prev_state.floor
+                    );
+                }
+            }
+        }
+
+        // Final stage: normal full-game start.
+        env.env_config.start_floor = 0;
+        env.reset().unwrap();
+        assert_eq!(env.prev_state.floor, 0);
+        assert_eq!(env.prev_state.score, 0);
+    }
+
     #[test]
     fn falling_types_do_not_collapse_to_class_7() {
         assert_eq!(ram::enemy_class_index(ram::ENEMY_FALLING_A), Some(3));
