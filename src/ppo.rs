@@ -535,6 +535,9 @@ pub struct PpoArgs {
     pub no_clock: bool,
     #[arg(long, default_value_t = false)]
     pub real_time: bool,
+    /// Start every episode on this game floor (1..=5; 0 = normal floor-1 start).
+    #[arg(long, default_value_t = 0)]
+    pub start_floor: u8,
 }
 
 impl Default for PpoArgs {
@@ -549,6 +552,7 @@ impl Default for PpoArgs {
             cpu: false,
             no_clock: false,
             real_time: false,
+            start_floor: 0,
         }
     }
 }
@@ -573,6 +577,9 @@ pub struct PlayPpoArgs {
     /// (matches training conditions; greedy collapses on this agent).
     #[arg(long, default_value_t = false)]
     pub stochastic: bool,
+    /// Start every episode on this game floor (1..=5; 0 = normal floor-1 start).
+    #[arg(long, default_value_t = 0)]
+    pub start_floor: u8,
 }
 
 // =============================================================================
@@ -682,6 +689,9 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     eprintln!("Device: {:?}", device);
     let num_envs = args.num_envs.max(1);
     eprintln!("Vector envs: {num_envs} (parallel worker threads)");
+    if args.start_floor > 0 {
+        eprintln!("Start floor: game floor {} (every episode begins there)", args.start_floor);
+    }
 
     let config = PpoConfig {
         total_timesteps: args.timesteps,
@@ -720,8 +730,10 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     }
 
     // Spawn vector-env workers and reset them all.
+    anyhow::ensure!(args.start_floor <= 5, "--start-floor must be 0..=5");
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
+        start_floor: args.start_floor,
         ..Default::default()
     };
     let mut cmd_txs: Vec<mpsc::Sender<VecCmd>> = Vec::with_capacity(num_envs);
@@ -739,6 +751,7 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
             auto_walk_target_x: env_config.auto_walk_target_x,
             auto_walk_timeout_frames: env_config.auto_walk_timeout_frames,
             random_noop_range: env_config.random_noop_range.clone(),
+            start_floor: env_config.start_floor,
         };
         let no_clock = args.no_clock;
         handles.push(std::thread::spawn(move || {
@@ -917,9 +930,11 @@ pub fn play_ppo(args: &PlayPpoArgs) -> Result<()> {
     let mut agent = PpoAgent::new(&device, PpoConfig::default())?;
     agent.load(&args.model)?;
 
+    anyhow::ensure!(args.start_floor <= 5, "--start-floor must be 0..=5");
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
         sticky_action_prob: 0.0,
+        start_floor: args.start_floor,
         ..Default::default()
     };
     let mut env = NesEnv::new(args.rom.clone(), !args.ui, env_config, RewardConfig::default())?;
@@ -1112,5 +1127,6 @@ mod tests {
         assert_eq!(args.num_envs, 11);
         assert_eq!(args.timesteps, 60_000_000);
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
+        assert_eq!(args.start_floor, 0); // 0 = normal floor-1 start
     }
 }

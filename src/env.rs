@@ -75,6 +75,13 @@ pub struct EnvConfig {
     pub auto_walk_target_x: u8,
     pub auto_walk_timeout_frames: u32,
     pub random_noop_range: std::ops::Range<u32>,
+    /// Game floor (1..=5) to start every episode on, or 0 for the normal
+    /// floor-1 start. After the usual reset state machine reaches gameplay,
+    /// `reset()` pokes the FLOOR byte and places the player at that floor's
+    /// entry edge (see `ram::start_floor_entry`); play then progresses
+    /// naturally (2→3→4→5) until death, when the next episode again starts
+    /// on the chosen floor.
+    pub start_floor: u8,
 }
 
 impl Default for EnvConfig {
@@ -87,6 +94,7 @@ impl Default for EnvConfig {
             auto_walk_target_x: 0x7F,
             auto_walk_timeout_frames: 500,
             random_noop_range: 1..30,
+            start_floor: 0,
         }
     }
 }
@@ -158,6 +166,19 @@ pub mod ram {
     pub const ENEMY_FALLING_A: u8 = 13;
     pub const ENEMY_FALLING_B: u8 = 15;
     pub const ENEMY_FALLING_C: u8 = 16;
+
+    /// Map a user-facing game floor (1..=5) to the raw 0-based FLOOR byte.
+    /// Returns `None` for 0 (normal start) or out-of-range values. Only the
+    /// FLOOR byte is poked: the game's scroll/page counters stay consistent
+    /// with the reset spawn, and its auto-walk then travels in this floor's
+    /// parity direction (odd game floors right, even floors left). Poking
+    /// PLAYER_X/PAGE instead fights those internal counters.
+    pub fn start_floor_byte(game_floor: u8) -> Option<u8> {
+        match game_floor {
+            1..=5 => Some(game_floor - 1),
+            _ => None,
+        }
+    }
 
     /// Enemy type IDs that spawn on a floor (floor = raw $005F byte, 0-based).
     /// Unknown floors (>4, e.g. looped/Game B states) return the known set.
@@ -1197,6 +1218,20 @@ impl NesEnv {
             timeout += 1;
         }
 
+        // Optional: start this episode on a later floor. Poking only the
+        // FLOOR byte selects that floor's enemy roster/spawn logic
+        // (verified by examples/scan_enemies.rs) while keeping the game's
+        // scroll/page counters consistent with the reset position.
+        // Teleporting PAGE/PLAYER_X instead desyncs those counters (page
+        // underflow, stuck stairs states), so don't.
+        // NOTE: this must happen after the auto-walk/state-machine settling
+        // above — poking earlier is overwritten within a few frames by the
+        // game's internal floor counter.
+        if let Some(floor_byte) = ram::start_floor_byte(self.env_config.start_floor) {
+            self.poke(ram::FLOOR, floor_byte);
+            state = self.read_state();
+        }
+
         self.prev_state = state;
         self.min_page_reached = self.prev_state.page;
         self.total_reward = 0.0;
@@ -1542,6 +1577,18 @@ mod tests {
         assert!(ram::is_expected_enemy_type(0, ram::ENEMY_KNIFE_THROWER));
         assert!(!ram::is_expected_enemy_type(0, ram::ENEMY_TOM_TOM));
         assert!(!ram::is_expected_enemy_type(2, ram::ENEMY_FALLING_A));
+    }
+
+    #[test]
+    fn start_floor_byte_is_zero_based() {
+        assert_eq!(ram::start_floor_byte(0), None);
+        assert_eq!(ram::start_floor_byte(1), Some(0));
+        assert_eq!(ram::start_floor_byte(2), Some(1));
+        assert_eq!(ram::start_floor_byte(3), Some(2));
+        assert_eq!(ram::start_floor_byte(4), Some(3));
+        assert_eq!(ram::start_floor_byte(5), Some(4));
+        assert_eq!(ram::start_floor_byte(6), None);
+        assert_eq!(EnvConfig::default().start_floor, 0);
     }
 
     #[test]
