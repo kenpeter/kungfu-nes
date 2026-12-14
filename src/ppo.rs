@@ -538,6 +538,11 @@ pub struct PpoArgs {
     /// Start every episode on this game floor (1..=5; 0 = normal floor-1 start).
     #[arg(long, default_value_t = 0)]
     pub start_floor: u8,
+    /// Base learning rate, linearly decayed to 10% by `--timesteps`.
+    /// Raise this for curriculum stages on a new floor (the decay factor
+    /// at a resumed step count can otherwise collapse the effective rate).
+    #[arg(long, default_value = "0.0003")]
+    pub lr: f64,
 }
 
 impl Default for PpoArgs {
@@ -553,6 +558,7 @@ impl Default for PpoArgs {
             no_clock: false,
             real_time: false,
             start_floor: 0,
+            lr: 3e-4,
         }
     }
 }
@@ -695,6 +701,7 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     let config = PpoConfig {
         total_timesteps: args.timesteps,
+        lr: args.lr,
         ..Default::default()
     };
     let mut agent = PpoAgent::new(&device, config.clone())?;
@@ -774,6 +781,12 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     let mut recent: VecDeque<f64> = VecDeque::with_capacity(100);
     let mut last_save: u64 = total_steps;
     let t_start = Instant::now();
+
+    // Apply the decayed LR for the resumed step count immediately, so the
+    // first rollout already trains at this stage's effective rate (instead
+    // of one rollout at the undecayed base rate).
+    let progress0 = total_steps as f64 / args.timesteps.max(1) as f64;
+    agent.optimizer.set_learning_rate(config.lr * (1.0 - 0.9 * progress0));
 
     while total_steps < args.timesteps {
         let rollout_target = (config.rollout_len * num_envs)
@@ -1123,6 +1136,8 @@ mod tests {
     fn start_floor_cli_parses_for_train_and_play() {
         let train = PpoArgs::try_parse_from(["kungfu-rl", "--start-floor", "4"]).unwrap();
         assert_eq!(train.start_floor, 4);
+        let train = PpoArgs::try_parse_from(["kungfu-rl", "--lr", "0.0007"]).unwrap();
+        assert_eq!(train.lr, 7e-4);
         let play = PlayPpoArgs::try_parse_from([
             "kungfu-rl",
             "--model",
@@ -1144,5 +1159,6 @@ mod tests {
         assert_eq!(args.timesteps, 60_000_000);
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
         assert_eq!(args.start_floor, 0); // 0 = normal floor-1 start
+        assert_eq!(args.lr, 3e-4);
     }
 }
