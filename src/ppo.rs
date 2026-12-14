@@ -6,7 +6,7 @@ use candle_nn::{AdamW, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMa
 use clap::Parser;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -543,6 +543,11 @@ pub struct PpoArgs {
     /// at a resumed step count can otherwise collapse the effective rate).
     #[arg(long, default_value = "0.0003")]
     pub lr: f64,
+    /// Anti-forgetting rehearsal: fraction of episode resets that start on
+    /// an earlier floor (uniform in 1..start_floor) instead of the stage
+    /// floor. 0.0 = off. Ignored for start floors 0 and 1.
+    #[arg(long, default_value = "0.0")]
+    pub rehearsal_prob: f64,
 }
 
 impl Default for PpoArgs {
@@ -559,6 +564,7 @@ impl Default for PpoArgs {
             real_time: false,
             start_floor: 0,
             lr: 3e-4,
+            rehearsal_prob: 0.0,
         }
     }
 }
@@ -597,8 +603,24 @@ pub struct PlayPpoArgs {
 // =============================================================================
 
 enum VecCmd {
-    Reset,
+    /// Reset the worker's env onto the given game floor (0 = normal start).
+    Reset(u8),
     Step(Action),
+}
+
+/// Pick the floor for an episode reset (anti-forgetting rehearsal): with
+/// probability `rehearsal_prob` choose uniformly among earlier floors
+/// `1..primary`, otherwise the stage's primary floor. Primary ≤ 1 (floor 1
+/// or full-game stage) always returns itself.
+fn pick_reset_floor(rng: &mut SmallRng, primary: u8, rehearsal_prob: f64) -> u8 {
+    if primary <= 1 || rehearsal_prob <= 0.0 {
+        return primary;
+    }
+    if rng.random::<f64>() < rehearsal_prob {
+        rng.random_range(1..primary)
+    } else {
+        primary
+    }
 }
 
 enum VecOut {
@@ -625,13 +647,16 @@ fn vec_worker(
     env.set_clock_enabled(!no_clock);
     while let Ok(cmd) = rx.recv() {
         let out = match cmd {
-            VecCmd::Reset => match env.reset() {
-                Ok(f) => VecOut::Reset(f),
-                Err(e) => {
-                    eprintln!("[vec-env] reset failed: {e:#}");
-                    return;
+            VecCmd::Reset(floor) => {
+                env.env_config.start_floor = floor;
+                match env.reset() {
+                    Ok(f) => VecOut::Reset(f),
+                    Err(e) => {
+                        eprintln!("[vec-env] reset failed: {e:#}");
+                        return;
+                    }
                 }
-            },
+            }
             VecCmd::Step(action) => {
                 // Absorb non-playing (state-machine) steps inside the worker so
                 // the main thread only ever sees stored, playing transitions.
@@ -674,13 +699,15 @@ fn save_meta(dir: &Path, total_steps: u64, best_ep_return: f64, episode: u64) ->
 }
 
 /// Per-floor training ledger (`curriculum_log.json` in the checkpoint dir):
-/// steps spent on each floor across all runs recording here, keyed by
-/// game floor ("0" = full-game start). Updated at stage start, every
-/// checkpoint save, and stage end. `steps_on_floor = last_step - first_step`
-/// within the ledger's lifetime.
+/// cumulative steps spent on each floor across all runs recording here,
+/// keyed by game floor ("0" = full-game start). The caller maintains the
+/// cumulative counts (seeded from this file via `load_floor_steps`) because
+/// rehearsal resets mix floors within a run. Updated at stage start, every
+/// checkpoint save, and stage end.
 fn log_curriculum_progress(
     dir: &Path,
     floor: u8,
+    steps_on_floor: u64,
     total_steps: u64,
     episode: u64,
     avg100: Option<f64>,
@@ -713,7 +740,7 @@ fn log_curriculum_progress(
         "floor": floor,
         "first_step": first_step,
         "last_step": total_steps,
-        "steps_on_floor": total_steps.saturating_sub(first_step),
+        "steps_on_floor": steps_on_floor,
         "episode_latest": episode,
         "avg100_latest": avg100_latest,
         "status": status,
@@ -721,6 +748,27 @@ fn log_curriculum_progress(
     });
     std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
     Ok(())
+}
+
+/// Seed per-floor cumulative step counts from an existing ledger, if any.
+fn load_floor_steps(dir: &Path) -> HashMap<u8, u64> {
+    let mut out = HashMap::new();
+    if let Some(v) = std::fs::read_to_string(dir.join("curriculum_log.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    {
+        if let Some(floors) = v["floors"].as_object() {
+            for (k, entry) in floors {
+                if let (Ok(floor), Some(steps)) = (
+                    k.parse::<u8>(),
+                    entry["steps_on_floor"].as_u64(),
+                ) {
+                    out.insert(floor, steps);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn load_meta(path: &Path) -> Option<(u64, f64, u64)> {
@@ -788,6 +836,10 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     // Spawn vector-env workers and reset them all.
     anyhow::ensure!(args.start_floor <= 5, "--start-floor must be 0..=5");
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&args.rehearsal_prob),
+        "--rehearsal-prob must be 0.0..=1.0"
+    );
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
         start_floor: args.start_floor,
@@ -817,9 +869,18 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
         cmd_txs.push(cmd_tx);
         out_rxs.push(out_rx);
     }
+    // Rehearsal resets: each worker's current episode floor, and the
+    // cumulative per-floor step counts for the ledger (seeded from disk).
+    let mut reset_rng = SmallRng::from_os_rng();
+    let mut floor_steps = load_floor_steps(&args.checkpoint_dir);
+    floor_steps.entry(args.start_floor).or_insert(0);
+    let mut worker_floor: Vec<u8> = (0..num_envs)
+        .map(|_| pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_prob))
+        .collect();
+
     let mut states: Vec<Features> = Vec::with_capacity(num_envs);
     for i in 0..num_envs {
-        cmd_txs[i].send(VecCmd::Reset)?;
+        cmd_txs[i].send(VecCmd::Reset(worker_floor[i]))?;
         match out_rxs[i].recv()? {
             VecOut::Reset(f) => states.push(f),
             VecOut::Step(_) => anyhow::bail!("vec-env {i} replied Step to Reset"),
@@ -841,6 +902,7 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     log_curriculum_progress(
         &args.checkpoint_dir,
         args.start_floor,
+        floor_steps[&args.start_floor],
         total_steps,
         episode,
         None,
@@ -892,9 +954,12 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                         best_ep_return = ep_return[i];
                         agent.save(&args.checkpoint_dir.join("ppo_best.safetensors"))?;
                     }
+                    *floor_steps.entry(worker_floor[i]).or_insert(0) += ep_len[i];
                     ep_return[i] = 0.0;
                     ep_len[i] = 0;
-                    cmd_txs[i].send(VecCmd::Reset)?;
+                    worker_floor[i] =
+                        pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_prob);
+                    cmd_txs[i].send(VecCmd::Reset(worker_floor[i]))?;
                     match out_rxs[i].recv()? {
                         VecOut::Reset(f) => states[i] = f,
                         VecOut::Step(_) => anyhow::bail!("vec-env {i} replied Step to Reset"),
@@ -968,14 +1033,17 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                     .join(format!("ppo_step_{total_steps}.safetensors")),
             )?;
             save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
-            log_curriculum_progress(
-                &args.checkpoint_dir,
-                args.start_floor,
-                total_steps,
-                episode,
-                Some(avg_ret),
-                "training",
-            )?;
+            for (f, steps) in &floor_steps {
+                log_curriculum_progress(
+                    &args.checkpoint_dir,
+                    *f,
+                    *steps,
+                    total_steps,
+                    episode,
+                    (*f == args.start_floor).then_some(avg_ret),
+                    "training",
+                )?;
+            }
             last_save = total_steps;
         }
         let fps = total_steps as f64 / t_start.elapsed().as_secs_f64();
@@ -988,14 +1056,17 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     agent.save(&args.checkpoint_dir.join("ppo_final.safetensors"))?;
     save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
-    log_curriculum_progress(
-        &args.checkpoint_dir,
-        args.start_floor,
-        total_steps,
-        episode,
-        Some(last_avg100),
-        "complete",
-    )?;
+    for (f, steps) in &floor_steps {
+        log_curriculum_progress(
+            &args.checkpoint_dir,
+            *f,
+            *steps,
+            total_steps,
+            episode,
+            (*f == args.start_floor).then_some(last_avg100),
+            if *f == args.start_floor { "complete" } else { "training" },
+        )?;
+    }
     eprintln!(
         "\n✅ PPO training complete. {total_steps} steps in {:.1}s",
         t_start.elapsed().as_secs_f64()
@@ -1232,10 +1303,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         // Floor 2: two updates within one stage.
-        log_curriculum_progress(&dir, 2, 1000, 10, Some(-20.0), "training").unwrap();
-        log_curriculum_progress(&dir, 2, 1750, 25, Some(-12.0), "training").unwrap();
+        log_curriculum_progress(&dir, 2, 0, 1000, 10, Some(-20.0), "training").unwrap();
+        log_curriculum_progress(&dir, 2, 750, 1750, 25, Some(-12.0), "training").unwrap();
         // Floor 3: a separate record starting at its own first step.
-        log_curriculum_progress(&dir, 3, 2000, 30, Some(5.0), "complete").unwrap();
+        log_curriculum_progress(&dir, 3, 0, 2000, 30, Some(5.0), "complete").unwrap();
 
         let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1254,6 +1325,33 @@ mod tests {
     }
 
     #[test]
+    fn rehearsal_pick_stays_on_primary_or_earlier_floors() {
+        let mut rng = SmallRng::from_seed([7; 32]);
+        // Off: always the primary floor.
+        for _ in 0..200 {
+            assert_eq!(pick_reset_floor(&mut rng, 2, 0.0), 2);
+        }
+        // Always rehearsing: uniform among earlier floors only.
+        for _ in 0..500 {
+            let f = pick_reset_floor(&mut rng, 5, 1.0);
+            assert!((1..5).contains(&f), "picked {f}");
+        }
+        // Floor 1 / full-game stages have nothing earlier to rehearse.
+        for _ in 0..50 {
+            assert_eq!(pick_reset_floor(&mut rng, 1, 1.0), 1);
+            assert_eq!(pick_reset_floor(&mut rng, 0, 1.0), 0);
+        }
+        // Mixed at 25%: mostly primary.
+        let mut primary = 0;
+        for _ in 0..1000 {
+            if pick_reset_floor(&mut rng, 3, 0.25) == 3 {
+                primary += 1;
+            }
+        }
+        assert!((600..900).contains(&primary), "primary count {primary}");
+    }
+
+    #[test]
     fn ppo_args_default_is_ppo_on_kungfu() {
         let args = PpoArgs::default();
         assert_eq!(args.rom, PathBuf::from("kungfu.nes"));
@@ -1263,5 +1361,6 @@ mod tests {
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
         assert_eq!(args.start_floor, 0); // 0 = normal floor-1 start
         assert_eq!(args.lr, 3e-4);
+        assert_eq!(args.rehearsal_prob, 0.0);
     }
 }

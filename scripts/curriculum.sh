@@ -13,7 +13,8 @@ run_stage() {
     echo "=== STAGE floor=$floor timesteps=$timesteps lr=$lr $(date) ==="
     cargo run --release --quiet -- train \
         --resume checkpoints_ppo/ppo_final.safetensors \
-        --start-floor "$floor" --lr "$lr" --timesteps "$timesteps"
+        --start-floor "$floor" --lr "$lr" --timesteps "$timesteps" \
+        --rehearsal-prob 0.25
 }
 
 # Resume point: 47,069,770 steps. Floor 2 gets 4M steps total (it is the
