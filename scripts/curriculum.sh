@@ -16,10 +16,12 @@ run_stage() {
         --start-floor "$floor" --lr "$lr" --timesteps "$timesteps"
 }
 
-# Resume point: 47,069,770 steps. Each stage adds 2M steps (final: 3M).
-run_stage 2 49069770 0.0007
-run_stage 3 51069770 0.0007
-run_stage 4 53069770 0.0007
-run_stage 5 55069770 0.0007
-run_stage 0 58069770 0.0003
+# Resume point: 47,069,770 steps. Floor 2 gets 4M steps total (it is the
+# first new floor to learn: low Tom Toms + grapplers); each later stage
+# adds 2M steps (final full-game stage: 3M).
+run_stage 2 51069770 0.0007
+run_stage 3 53069770 0.0007
+run_stage 4 55069770 0.0007
+run_stage 5 57069770 0.0007
+run_stage 0 60069770 0.0003
 echo "ALL STAGES DONE $(date)"
