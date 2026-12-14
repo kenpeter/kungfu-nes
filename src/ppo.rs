@@ -673,6 +673,56 @@ fn save_meta(dir: &Path, total_steps: u64, best_ep_return: f64, episode: u64) ->
     Ok(())
 }
 
+/// Per-floor training ledger (`curriculum_log.json` in the checkpoint dir):
+/// steps spent on each floor across all runs recording here, keyed by
+/// game floor ("0" = full-game start). Updated at stage start, every
+/// checkpoint save, and stage end. `steps_on_floor = last_step - first_step`
+/// within the ledger's lifetime.
+fn log_curriculum_progress(
+    dir: &Path,
+    floor: u8,
+    total_steps: u64,
+    episode: u64,
+    avg100: Option<f64>,
+    status: &str,
+) -> Result<()> {
+    let path = dir.join("curriculum_log.json");
+    let mut root: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &serde_json::Value| v["floors"].is_object())
+        .unwrap_or_else(|| serde_json::json!({ "floors": {} }));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = floor.to_string();
+    let floors = root["floors"].as_object_mut().expect("checked above");
+    let entry = floors.entry(key).or_insert_with(|| {
+        serde_json::json!({
+            "floor": floor,
+            "first_step": total_steps,
+            "avg100_latest": null,
+        })
+    });
+    let first_step = entry["first_step"].as_u64().unwrap_or(total_steps);
+    let avg100_latest = avg100
+        .or_else(|| entry["avg100_latest"].as_f64())
+        .map(serde_json::Value::from);
+    *entry = serde_json::json!({
+        "floor": floor,
+        "first_step": first_step,
+        "last_step": total_steps,
+        "steps_on_floor": total_steps.saturating_sub(first_step),
+        "episode_latest": episode,
+        "avg100_latest": avg100_latest,
+        "status": status,
+        "updated_at_unix": now,
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
 fn load_meta(path: &Path) -> Option<(u64, f64, u64)> {
     let data = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&data).ok()?;
@@ -787,6 +837,15 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     // of one rollout at the undecayed base rate).
     let progress0 = total_steps as f64 / args.timesteps.max(1) as f64;
     agent.optimizer.set_learning_rate(config.lr * (1.0 - 0.9 * progress0));
+    let mut last_avg100 = 0.0f64;
+    log_curriculum_progress(
+        &args.checkpoint_dir,
+        args.start_floor,
+        total_steps,
+        episode,
+        None,
+        "training",
+    )?;
 
     while total_steps < args.timesteps {
         let rollout_target = (config.rollout_len * num_envs)
@@ -895,6 +954,13 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
             .optimizer
             .set_learning_rate(config.lr * (1.0 - 0.9 * progress));
 
+        let avg_ret = if recent.is_empty() {
+            0.0
+        } else {
+            recent.iter().sum::<f64>() / recent.len() as f64
+        };
+        last_avg100 = avg_ret;
+
         if total_steps.saturating_sub(last_save) >= 100_000 {
             agent.save(
                 &args
@@ -902,14 +968,16 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                     .join(format!("ppo_step_{total_steps}.safetensors")),
             )?;
             save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
+            log_curriculum_progress(
+                &args.checkpoint_dir,
+                args.start_floor,
+                total_steps,
+                episode,
+                Some(avg_ret),
+                "training",
+            )?;
             last_save = total_steps;
         }
-
-        let avg_ret = if recent.is_empty() {
-            0.0
-        } else {
-            recent.iter().sum::<f64>() / recent.len() as f64
-        };
         let fps = total_steps as f64 / t_start.elapsed().as_secs_f64();
         eprintln!(
             "Steps {total_steps:>8} | Ep {episode} | Avg100 {avg_ret:>8.1} | BestEp {best_ep_return:>8.1} | \
@@ -920,6 +988,14 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     agent.save(&args.checkpoint_dir.join("ppo_final.safetensors"))?;
     save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
+    log_curriculum_progress(
+        &args.checkpoint_dir,
+        args.start_floor,
+        total_steps,
+        episode,
+        Some(last_avg100),
+        "complete",
+    )?;
     eprintln!(
         "\n✅ PPO training complete. {total_steps} steps in {:.1}s",
         t_start.elapsed().as_secs_f64()
@@ -1148,6 +1224,33 @@ mod tests {
         .unwrap();
         assert_eq!(play.start_floor, 2);
         assert_eq!(PlayPpoArgs::try_parse_from(["kungfu-rl", "--model", "m.safetensors"]).unwrap().start_floor, 0);
+    }
+
+    #[test]
+    fn curriculum_log_tracks_steps_per_floor() {
+        let dir = std::env::temp_dir().join(format!("ppo_curriculum_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Floor 2: two updates within one stage.
+        log_curriculum_progress(&dir, 2, 1000, 10, Some(-20.0), "training").unwrap();
+        log_curriculum_progress(&dir, 2, 1750, 25, Some(-12.0), "training").unwrap();
+        // Floor 3: a separate record starting at its own first step.
+        log_curriculum_progress(&dir, 3, 2000, 30, Some(5.0), "complete").unwrap();
+
+        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let f2 = &v["floors"]["2"];
+        assert_eq!(f2["first_step"], 1000);
+        assert_eq!(f2["last_step"], 1750);
+        assert_eq!(f2["steps_on_floor"], 750);
+        assert_eq!(f2["avg100_latest"], -12.0);
+        assert_eq!(f2["status"], "training");
+        let f3 = &v["floors"]["3"];
+        assert_eq!(f3["first_step"], 2000);
+        assert_eq!(f3["steps_on_floor"], 0);
+        assert_eq!(f3["status"], "complete");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
