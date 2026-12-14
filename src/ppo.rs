@@ -1473,6 +1473,37 @@ mod tests {
         assert!((400..600).contains(&p5), "floor5 primary count {p5}");
     }
 
+    /// Every stage's episode split at the curriculum's per-floor rate 0.2:
+    /// rehearsal total grows 20% → 40% → 50% (cap) as earlier floors
+    /// accumulate, split evenly among them; the new floor keeps ≥50%.
+    #[test]
+    fn rehearsal_portions_by_stage() {
+        // (primary, expected % per floor 1..=primary): rehearsal floors
+        // first (uniform), primary last.
+        let cases: &[(u8, &[f64])] = &[
+            (2, &[20.0, 80.0]),
+            (3, &[20.0, 20.0, 60.0]),
+            (4, &[16.7, 16.7, 16.7, 50.0]),
+            (5, &[12.5, 12.5, 12.5, 12.5, 50.0]),
+        ];
+        for &(primary, expected) in cases {
+            let mut rng = SmallRng::from_seed([11; 32]);
+            let draws = 20_000;
+            let mut counts = vec![0u64; primary as usize];
+            for _ in 0..draws {
+                counts[(pick_reset_floor(&mut rng, primary, 0.2) - 1) as usize] += 1;
+            }
+            for (i, &want) in expected.iter().enumerate() {
+                let got = counts[i] as f64 / draws as f64 * 100.0;
+                assert!(
+                    (got - want).abs() <= 2.0,
+                    "stage floor {primary}: floor {} share {got:.1}% != expected {want}%",
+                    i + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn ppo_args_default_is_ppo_on_kungfu() {
         let args = PpoArgs::default();
