@@ -1656,22 +1656,32 @@ mod tests {
 
     #[test]
     fn eval_clean_rate_returns_a_fraction() {
-        // Real-ROM smoke test of the gate evaluator: an untrained agent's
-        // clean rate on floor 2 is some fraction in [0, 1] (likely 0) —
-        // the assertion is that episodes run, reset onto floor 2, and the
-        // reached-next-floor accounting produces a valid rate.
+        // Real-ROM smoke test of the gate evaluator on EVERY gated floor:
+        // episodes run, reset onto that floor, and the reached-next-floor
+        // accounting produces a valid fraction (count/episodes). An
+        // untrained agent is expected to be well below the 80% gate on
+        // each floor — the gate must hold it there.
         let device = Device::Cpu;
         let mut agent = PpoAgent::new(&device, PpoConfig::default()).unwrap();
-        let rate = eval_clean_rate(
-            &mut agent,
-            &PathBuf::from("kungfu.nes"),
-            2,
-            3,
-            2,
-        )
-        .unwrap();
-        assert!((0.0..=1.0).contains(&rate));
-        assert!(((rate * 3.0) - (rate * 3.0).round()).abs() < 1e-6);
+        for floor in 2..=5u8 {
+            let episodes = 2;
+            let rate = eval_clean_rate(
+                &mut agent,
+                &PathBuf::from("kungfu.nes"),
+                floor,
+                episodes,
+                2,
+            )
+            .unwrap();
+            assert!((0.0..=1.0).contains(&rate), "floor {floor} rate {rate}");
+            assert!(
+                ((rate * episodes as f64) - (rate * episodes as f64).round()).abs() < 1e-6,
+                "floor {floor} rate {rate} is not a count/{episodes} fraction"
+            );
+            // Untrained: at most 1 of 2 episodes can clean a floor it has
+            // never trained on, so the 80% gate must hold on every floor.
+            assert!(rate <= 0.5, "floor {floor}: untrained rate {rate}");
+        }
     }
 
     #[test]
