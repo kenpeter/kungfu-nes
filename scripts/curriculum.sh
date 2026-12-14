@@ -14,7 +14,7 @@ run_stage() {
     cargo run --release --quiet -- train \
         --resume checkpoints_ppo/ppo_final.safetensors \
         --start-floor "$floor" --lr "$lr" --timesteps "$timesteps" \
-        --rehearsal-prob 0.25
+        --rehearsal-per-floor-prob 0.2
 }
 
 # Resume point: 47,069,770 steps. Floor 2 gets 4M steps total (it is the

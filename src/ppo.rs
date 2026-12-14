@@ -543,11 +543,11 @@ pub struct PpoArgs {
     /// at a resumed step count can otherwise collapse the effective rate).
     #[arg(long, default_value = "0.0003")]
     pub lr: f64,
-    /// Anti-forgetting rehearsal: fraction of episode resets that start on
-    /// an earlier floor (uniform in 1..start_floor) instead of the stage
-    /// floor. 0.0 = off. Ignored for start floors 0 and 1.
+    /// Anti-forgetting rehearsal rate per earlier floor: total rehearsal
+    /// share = min(50%, this × (start_floor − 1)), split uniformly among
+    /// earlier floors. 0.0 = off. Ignored for start floors 0 and 1.
     #[arg(long, default_value = "0.0")]
-    pub rehearsal_prob: f64,
+    pub rehearsal_per_floor_prob: f64,
 }
 
 impl Default for PpoArgs {
@@ -564,7 +564,7 @@ impl Default for PpoArgs {
             real_time: false,
             start_floor: 0,
             lr: 3e-4,
-            rehearsal_prob: 0.0,
+            rehearsal_per_floor_prob: 0.0,
         }
     }
 }
@@ -608,15 +608,19 @@ enum VecCmd {
     Step(Action),
 }
 
-/// Pick the floor for an episode reset (anti-forgetting rehearsal): with
-/// probability `rehearsal_prob` choose uniformly among earlier floors
-/// `1..primary`, otherwise the stage's primary floor. Primary ≤ 1 (floor 1
-/// or full-game stage) always returns itself.
-fn pick_reset_floor(rng: &mut SmallRng, primary: u8, rehearsal_prob: f64) -> u8 {
-    if primary <= 1 || rehearsal_prob <= 0.0 {
+/// Pick the floor for an episode reset (anti-forgetting rehearsal).
+/// `per_floor_prob` is the rehearsal share *per earlier floor*: total
+/// rehearsal probability grows with the number of earlier floors
+/// (`per_floor_prob × (primary - 1)`), capped at 50% so the stage's new
+/// floor always keeps at least half of episodes. Rehearsal episodes choose
+/// uniformly among earlier floors `1..primary`. Primary ≤ 1 (floor 1 or
+/// full-game stage) always returns itself.
+fn pick_reset_floor(rng: &mut SmallRng, primary: u8, per_floor_prob: f64) -> u8 {
+    if primary <= 1 || per_floor_prob <= 0.0 {
         return primary;
     }
-    if rng.random::<f64>() < rehearsal_prob {
+    let total_rehearsal = (per_floor_prob * (primary - 1) as f64).min(0.5);
+    if rng.random::<f64>() < total_rehearsal {
         rng.random_range(1..primary)
     } else {
         primary
@@ -837,8 +841,8 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     // Spawn vector-env workers and reset them all.
     anyhow::ensure!(args.start_floor <= 5, "--start-floor must be 0..=5");
     anyhow::ensure!(
-        (0.0..=1.0).contains(&args.rehearsal_prob),
-        "--rehearsal-prob must be 0.0..=1.0"
+        (0.0..=1.0).contains(&args.rehearsal_per_floor_prob),
+        "--rehearsal-per-floor-prob must be 0.0..=1.0"
     );
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
@@ -875,7 +879,7 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     let mut floor_steps = load_floor_steps(&args.checkpoint_dir);
     floor_steps.entry(args.start_floor).or_insert(0);
     let mut worker_floor: Vec<u8> = (0..num_envs)
-        .map(|_| pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_prob))
+        .map(|_| pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_per_floor_prob))
         .collect();
 
     let mut states: Vec<Features> = Vec::with_capacity(num_envs);
@@ -958,7 +962,7 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                     ep_return[i] = 0.0;
                     ep_len[i] = 0;
                     worker_floor[i] =
-                        pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_prob);
+                        pick_reset_floor(&mut reset_rng, args.start_floor, args.rehearsal_per_floor_prob);
                     cmd_txs[i].send(VecCmd::Reset(worker_floor[i]))?;
                     match out_rxs[i].recv()? {
                         VecOut::Reset(f) => states[i] = f,
@@ -1372,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn train_ppo_rejects_invalid_floor_and_rehearsal_prob() {
+    fn train_ppo_rejects_invalid_floor_and_rehearsal_per_floor_prob() {
         let dir = std::env::temp_dir().join(format!("ppo_invalid_test_{}", std::process::id()));
         let mut args = PpoArgs::default();
         args.cpu = true;
@@ -1383,7 +1387,7 @@ mod tests {
         let mut args = PpoArgs::default();
         args.cpu = true;
         args.checkpoint_dir = dir.clone();
-        args.rehearsal_prob = 1.5;
+        args.rehearsal_per_floor_prob = 1.5;
         assert!(train_ppo(&args).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1407,7 +1411,7 @@ mod tests {
             real_time: false,
             start_floor: 2,
             lr: 3e-4,
-            rehearsal_prob: 0.5,
+            rehearsal_per_floor_prob: 0.5,
         };
         train_ppo(&args).unwrap();
 
@@ -1434,24 +1438,39 @@ mod tests {
         for _ in 0..200 {
             assert_eq!(pick_reset_floor(&mut rng, 2, 0.0), 2);
         }
-        // Always rehearsing: uniform among earlier floors only.
-        for _ in 0..500 {
+        // Per-floor rate 1.0 on floor 5: total rehearsal caps at 50%, so
+        // roughly half the picks are the primary floor, half earlier floors.
+        let mut primary = 0;
+        for _ in 0..1000 {
             let f = pick_reset_floor(&mut rng, 5, 1.0);
-            assert!((1..5).contains(&f), "picked {f}");
+            assert!((1..=5).contains(&f), "picked {f}");
+            if f == 5 {
+                primary += 1;
+            }
         }
+        assert!((400..600).contains(&primary), "primary count {primary}");
         // Floor 1 / full-game stages have nothing earlier to rehearse.
         for _ in 0..50 {
             assert_eq!(pick_reset_floor(&mut rng, 1, 1.0), 1);
             assert_eq!(pick_reset_floor(&mut rng, 0, 1.0), 0);
         }
-        // Mixed at 25%: mostly primary.
-        let mut primary = 0;
+        // Dynamic growth at per-floor 0.2: floor 2 (one earlier floor)
+        // rehearses 20% → ~80% primary; floor 5 caps total rehearsal at
+        // 50% → ~50% primary.
+        let mut p2 = 0;
         for _ in 0..1000 {
-            if pick_reset_floor(&mut rng, 3, 0.25) == 3 {
-                primary += 1;
+            if pick_reset_floor(&mut rng, 2, 0.2) == 2 {
+                p2 += 1;
             }
         }
-        assert!((600..900).contains(&primary), "primary count {primary}");
+        assert!((700..900).contains(&p2), "floor2 primary count {p2}");
+        let mut p5 = 0;
+        for _ in 0..1000 {
+            if pick_reset_floor(&mut rng, 5, 0.2) == 5 {
+                p5 += 1;
+            }
+        }
+        assert!((400..600).contains(&p5), "floor5 primary count {p5}");
     }
 
     #[test]
@@ -1464,6 +1483,6 @@ mod tests {
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
         assert_eq!(args.start_floor, 0); // 0 = normal floor-1 start
         assert_eq!(args.lr, 3e-4);
-        assert_eq!(args.rehearsal_prob, 0.0);
+        assert_eq!(args.rehearsal_per_floor_prob, 0.0);
     }
 }
