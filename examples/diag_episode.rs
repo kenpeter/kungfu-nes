@@ -1,6 +1,8 @@
-//! One greedy episode with per-floor summaries: steps, global-x range,
-//! action histogram, and reward breakdown per floor.
-//! Usage: cargo run --release --example diag_episode -- <model> [stochastic]
+//! Episode diagnostic with per-floor summaries: steps, global-x range,
+//! action histogram, and reward breakdown per floor. With --episodes N it
+//! plays N episodes from --start-floor and prints an EVAL clean-rate line
+//! (fraction of episodes that reached a later floor).
+//! Usage: cargo run --release --example diag_episode -- <model> [stochastic] [start_floor] [--episodes N]
 
 use anyhow::Result;
 use kungfu_rl_rs::env::{ram, Action, EnvConfig, NesEnv, RewardConfig};
@@ -53,15 +55,23 @@ fn main() -> Result<()> {
     let model = PathBuf::from(args.next().expect("usage: diag_episode <model> [greedy|stochastic|left|noop|bot] [start_floor]"));
     let mut policy = "greedy".to_string();
     let mut start_floor = 0u8;
-    for arg in args {
-        match arg.as_str() {
-            "stochastic" | "left" | "right" | "noop" | "bot" => policy = arg,
+    let mut episodes: u64 = 1;
+    let argv: Vec<String> = args.collect();
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "stochastic" | "left" | "right" | "noop" | "bot" => policy = argv[i].clone(),
+            "--episodes" => {
+                i += 1;
+                episodes = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
             _ => {
-                if let Ok(n) = arg.parse::<u8>() {
+                if let Ok(n) = argv[i].parse::<u8>() {
                     start_floor = n;
                 }
             }
         }
+        i += 1;
     }
     let traversal = matches!(policy.as_str(), "left" | "noop" | "bot");
     eprintln!("policy={policy} start_floor={start_floor}");
@@ -78,13 +88,19 @@ fn main() -> Result<()> {
     };
     let mut env = NesEnv::new(PathBuf::from("kungfu.nes"), true, env_config, RewardConfig::default())?;
 
-    let mut state = env.reset()?;
-    let mut steps = 0u64;
-    let mut cur_floor = env.prev_state.floor;
-    let mut floor_steps = 0u64;
-    let mut gx_min = i32::MAX;
-    let mut gx_max = i32::MIN;
     let mut actions: HashMap<String, u64> = HashMap::new();
+    let mut clean = 0u64;
+    for _ep in 0..episodes {
+        env.clear_reward_breakdown();
+        let mut state = env.reset()?;
+        let start_byte = env.prev_state.floor;
+        let mut cur_floor = start_byte;
+        let mut steps = 0u64;
+        let mut floor_steps = 0u64;
+        let mut gx_min = i32::MAX;
+        let mut gx_max = i32::MIN;
+        actions.clear();
+        let mut reached_next = false;
 
     let summarize = |floor: u8, steps: u64, gx_min: i32, gx_max: i32,
                      actions: &HashMap<String, u64>, env: &NesEnv| {
@@ -132,6 +148,9 @@ fn main() -> Result<()> {
 
         let f = env.prev_state.floor;
         if f != cur_floor {
+            if cur_floor == start_byte {
+                reached_next = true;
+            }
             let s = &env.prev_state;
             eprintln!(
                 "TRANSITION {cur_floor}->{f} at step {steps}: page={} px={} py={} pose={} state={} hp={} lives={} gx={} score={} kills={}",
@@ -167,7 +186,17 @@ fn main() -> Result<()> {
             }
         }
     }
-    summarize(cur_floor, floor_steps, gx_min, gx_max, &actions, &env);
-    eprintln!("episode end: steps={steps} floor={} score={} kills={}", env.prev_state.floor, env.prev_state.score, env.prev_state.kill_count);
+        summarize(cur_floor, floor_steps, gx_min, gx_max, &actions, &env);
+        eprintln!("episode end: steps={steps} floor={} score={} kills={}", env.prev_state.floor, env.prev_state.score, env.prev_state.kill_count);
+        if reached_next {
+            clean += 1;
+        }
+    }
+    eprintln!(
+        "EVAL episodes={} clean={} clean_rate={:.2}",
+        episodes,
+        clean,
+        clean as f64 / episodes.max(1) as f64
+    );
     Ok(())
 }
