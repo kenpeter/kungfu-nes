@@ -1321,6 +1321,109 @@ mod tests {
         assert_eq!(f3["steps_on_floor"], 0);
         assert_eq!(f3["status"], "complete");
 
+        // Seeding from disk returns the cumulative counts.
+        let seeded = load_floor_steps(&dir);
+        assert_eq!(seeded[&2], 750);
+        assert_eq!(seeded[&3], 0);
+
+        // A corrupt ledger is discarded and recreated, not fatal.
+        std::fs::write(dir.join("curriculum_log.json"), "not json").unwrap();
+        log_curriculum_progress(&dir, 2, 5, 3000, 40, None, "training").unwrap();
+        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["floors"]["2"]["steps_on_floor"], 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppo_update_and_act_batch_on_synthetic_rollout() {
+        let device = Device::Cpu;
+        let mut agent = PpoAgent::new(&device, PpoConfig::default()).unwrap();
+
+        let states: Vec<Features> = (0..16)
+            .map(|i| {
+                let mut s = [0.0f32; STATE_DIM];
+                s[0] = i as f32 / 16.0;
+                s
+            })
+            .collect();
+        let batch = agent.act_batch(&states, false).unwrap();
+        assert_eq!(batch.len(), 16);
+        assert!(batch.iter().all(|(a, lp, v)| *a < Action::COUNT && *lp <= 0.0 && lp.is_finite() && v.is_finite()));
+        let greedy = agent.act_batch(&states, true).unwrap();
+        assert!(greedy.iter().all(|(a, _, _)| *a < Action::COUNT));
+        assert!(agent.value(&states[0]).unwrap().is_finite());
+
+        // One PPO update over the synthetic rollout exercises the full
+        // loss/clip/optimizer path.
+        let flat: Vec<f32> = states.iter().flat_map(|s| s.iter().copied()).collect();
+        let states_t = Tensor::from_vec(flat, (16, STATE_DIM), &device).unwrap();
+        let actions_t = Tensor::from_vec(batch.iter().map(|b| b.0 as i64).collect::<Vec<_>>(), (16,), &device).unwrap();
+        let old_lp_t = Tensor::from_vec(batch.iter().map(|b| b.1).collect::<Vec<_>>(), (16,), &device).unwrap();
+        let adv: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+        let adv_t = Tensor::from_vec(adv.clone(), (16,), &device).unwrap();
+        let rets: Vec<f32> = batch.iter().zip(&adv).map(|(b, a)| b.2 + a).collect();
+        let ret_t = Tensor::from_vec(rets, (16,), &device).unwrap();
+
+        let stats = agent.update(&states_t, &actions_t, &old_lp_t, &adv_t, &ret_t).unwrap();
+        assert!(stats.entropy > 0.0 && stats.entropy.is_finite());
+        assert!(stats.policy_loss.is_finite() && stats.value_loss.is_finite() && stats.approx_kl.is_finite());
+    }
+
+    #[test]
+    fn train_ppo_rejects_invalid_floor_and_rehearsal_prob() {
+        let dir = std::env::temp_dir().join(format!("ppo_invalid_test_{}", std::process::id()));
+        let mut args = PpoArgs::default();
+        args.cpu = true;
+        args.checkpoint_dir = dir.clone();
+        args.start_floor = 6;
+        assert!(train_ppo(&args).is_err());
+
+        let mut args = PpoArgs::default();
+        args.cpu = true;
+        args.checkpoint_dir = dir.clone();
+        args.rehearsal_prob = 1.5;
+        assert!(train_ppo(&args).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn train_ppo_tiny_run_exercises_workers_rehearsal_and_ledger() {
+        // End-to-end on the real ROM: 2 workers, floor-2 stage with 50%
+        // rehearsal resets, tiny step budget. Exercises worker threads,
+        // mixed-floor resets, act_batch, GAE, update, and ledger writes.
+        let dir = std::env::temp_dir().join(format!("ppo_tiny_test_{}", std::process::id()));
+        let args = PpoArgs {
+            rom: PathBuf::from("kungfu.nes"),
+            timesteps: 12_000,
+            frame_skip: 2,
+            num_envs: 2,
+            checkpoint_dir: dir.clone(),
+            resume: None,
+            cpu: true,
+            no_clock: false,
+            real_time: false,
+            start_floor: 2,
+            lr: 3e-4,
+            rehearsal_prob: 0.5,
+        };
+        train_ppo(&args).unwrap();
+
+        assert!(dir.join("ppo_final.safetensors").exists());
+        assert!(dir.join("ppo_meta.json").exists());
+        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let total_on_floors: u64 = v["floors"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|e| e["steps_on_floor"].as_u64())
+            .sum();
+        assert!(total_on_floors > 0, "ledger must record mixed-floor steps: {text}");
+        assert_eq!(v["floors"]["2"]["status"], "complete");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

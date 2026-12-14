@@ -115,3 +115,32 @@ impl Drop for AudioOutput {
         let _ = self.stream.pause();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_output_pads_with_silence() {
+        let rb = Arc::new(HeapRb::<f32>::new(64));
+        let (mut producer, mut consumer) = rb.split();
+        producer.try_push(0.5).unwrap();
+        producer.try_push(-0.25).unwrap();
+        let mut out = [9.0f32; 4];
+        AudioOutput::fill_output(&mut out, &mut consumer);
+        assert_eq!(out, [0.5, -0.25, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn new_without_device_is_an_error_not_a_panic() {
+        // Headless machines have no output device: new() must fail cleanly.
+        // On machines with a device, the stream comes up with sane config.
+        if let Ok(mut audio) = AudioOutput::new() {
+            assert!(audio.sample_rate() > 0);
+            assert!(audio.channels() > 0);
+            audio.set_gain(0.5);
+            audio.push_samples(&[]);
+            audio.push_samples(&[0.1, -0.2, 2.0]);
+        }
+    }
+}

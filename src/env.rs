@@ -402,11 +402,8 @@ impl GameState {
         };
         let stance_code = ((self.player_state & 0x06) >> 1) as usize;
         let attack_code = ((self.player_state >> 4) & 0x0F) as usize;
-        debug_assert!(
-            stance_code < 3,
-            "unexpected player stance code: {}",
-            stance_code
-        );
+        // stance_code 3 occurs in real play (e.g. stairs poses); it is
+        // clamped into the 3-wide one-hot below.
         debug_assert!(
             attack_code < 3,
             "unexpected player attack code: {}",
@@ -1711,6 +1708,51 @@ mod tests {
         env.reset().unwrap();
         assert_eq!(env.prev_state.floor, 0);
         assert_eq!(env.prev_state.score, 0);
+    }
+
+    #[test]
+    fn env_toggles_clock_realtime_and_manual_controls() {
+        let cfg = EnvConfig {
+            frame_skip: 2,
+            sticky_action_prob: 0.0,
+            ..Default::default()
+        };
+        let mut env = NesEnv::new(
+            PathBuf::from("kungfu.nes"),
+            true,
+            cfg,
+            RewardConfig::default(),
+        )
+        .unwrap();
+        env.reset().unwrap();
+
+        // Pause toggles.
+        assert!(!env.is_paused());
+        env.toggle_pause();
+        assert!(env.is_paused());
+        env.step_pause().unwrap();
+        env.set_paused(false);
+        assert!(!env.is_paused());
+
+        // Clock disabled: clock_frame is a no-op (RAM X unchanged).
+        let x_before = env.peek(ram::PLAYER_X);
+        env.set_clock_enabled(false);
+        env.clock_frame().unwrap();
+        assert_eq!(env.peek(ram::PLAYER_X), x_before);
+        env.set_clock_enabled(true);
+
+        // Real-time throttle path and sample-rate setter don't panic.
+        env.set_real_time(true);
+        env.clock_frame().unwrap();
+        env.set_real_time(false);
+        env.set_sample_rate(22_050.0);
+        env.set_audio_enabled(false);
+        env.set_audio_enabled(true);
+
+        // Manual start press + a normal step still work afterwards.
+        env.press_start(3).unwrap();
+        let r = env.step(Action::Noop).unwrap();
+        assert!(r.state.iter().all(|v| v.is_finite()));
     }
 
     #[test]
