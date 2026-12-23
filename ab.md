@@ -5,69 +5,78 @@ ROM: `/home/kenpeter/work/kungfu-nes/kungfu.nes` (40KB)
 
 ---
 
-## PPO Architecture
+## PPO Architecture (Default Algorithm)
 
-The PPO agent uses a simpler actor-critic architecture with 3-layer MLPs:
+The PPO agent uses an actor-critic architecture with 3-layer MLPs plus a 2-head attention block:
 
 ```
-State [f32; 99]
+State [f32; 106]
     │
-    ├──→ Actor (policy): fc1 → ReLU → fc2 → ReLU → fc3 → logits(13 actions)
+    ├──→ Actor (policy): fc1 → ReLU → fc2 → ReLU → fc3 → attention → logits(13 actions)
     │                                     (hidden_size=256 default)
     │
-    └──→ Critic (value): fc1 → ReLU → fc2 → ReLU → fc3 → value V(s) (1 scalar)
+    └──→ Critic (value): fc1 → ReLU → fc2 → ReLU → fc3 → attention → value V(s) (1 scalar)
                                               (hidden_size=256 default)
 ```
 
-**Actor network** (`src/ppo.rs:61-81`):
-- 3 fully connected layers: STATE_DIM → hidden → hidden → Action::COUNT
+**Actor network** (`src/ppo.rs`):
+- 3 fully connected layers: STATE_DIM(106) → hidden(256) → hidden(256) → Action::COUNT(13)
 - ReLU activation between layers
+- 2-head scaled dot-product attention block inserted before output (zero-init output projection = identity at startup)
 - Output: raw logits for all 13 actions
 
-**Critic network** (`src/ppo.rs:84-104`):
-- 3 fully connected layers: STATE_DIM → hidden → hidden → 1
+**Critic network** (`src/ppo.rs`):
+- 3 fully connected layers: STATE_DIM(106) → hidden(256) → hidden(256) → 1
 - ReLU activation between layers
+- Same 2-head attention block before value output
 - Output: state value V(s) (single scalar)
 
-**PPO training** (`src/ppo.rs:259-349`):
+**PPO training** (`src/ppo.rs:train_ppo`):
 - Clipped surrogate objective with clip_range=0.2
 - Generalized Advantage Estimation (GAE) with gamma=0.99, lambda=0.95
-- Multiple epochs (default 4) over minibatches
+- Multiple epochs (default 4) over minibatches (minibatch_size=256)
 - Entropy bonus (ent_coef=0.01) and value loss (vf_coef=0.5)
+- Max grad norm: 0.5
+- LR: 3e-4, AdamW, linearly decayed to 10% by end of `--timesteps`
+- Rollout length: 2048 steps per env
+- Vector envs: 11 parallel worker threads (lockstep rounds)
 
 ---
 
 ## Overview
 
-DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
+PPO reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 - Language: Rust
 - ML framework: candle (Hugging Face)
-- Device: CUDA on Linux (GPU), CPU fallback
+- Device: CUDA on Linux (GPU), CPU fallback (`--cpu`)
 - Input: NES RAM directly (no screen capture)
-- State: 99-dimensional feature vector
+- State: 106-dimensional feature vector (99 RAM-derived + enemy pose/lives/kill/score)
 - Actions: 13 discrete actions
-- Network: Dueling DQN + Double DQN + experience replay
+- Network: Actor-Critic PPO + 2-head attention
 
 ---
 
-## RAM Map — 66 Addresses
+## RAM Map — State Features (STATE_DIM = 106)
 
-### Scalar addresses (18)
+`src/lib.rs`: `pub const STATE_DIM: usize = 106;`
+`src/env.rs`: `RewardConfig` with reward shaping knobs.
+
+### Scalar addresses
 
 | Address | Name | Size | Description |
 |---|---|---|---|
 | `0x005C` | PLAYER_LIVES | 1 byte | Remaining lives (0-5, 3 at start) |
-| `0x00D4` | PLAYER_X | 1 byte | Player horizontal position (screen-space, 0-255) |
-| `0x00D3` | BOSS_X | 1 byte | Boss horizontal position (screen-space, 0-255) |
-| `0x00B6` | PLAYER_Y | 1 byte | Player vertical position (screen-space, 0-255) |
-| `0x00B5` | BOSS_Y | 1 byte | Boss vertical position (screen-space, 0-255) |
+| `0x00D4` | PLAYER_X | 1 byte | Player horizontal position |
+| `0x00D3` | BOSS_X | 1 byte | Boss horizontal position |
+| `0x00B6` | PLAYER_Y | 1 byte | Player vertical position |
+| `0x00B5` | BOSS_Y | 1 byte | Boss vertical position |
 | `0x04A6` | PLAYER_HP | 1 byte | Player health (0-48, `0xFF` sentinel during death) |
 | `0x036E` | PLAYER_POSE | 1 byte | Player pose/animation index |
-| `0x036F` | PLAYER_STATE | 1 byte | Player direction + attack state (low nibble: direction/stance, high nibble: attack type) |
+| `0x036F` | PLAYER_STATE | 1 byte | Player direction + attack state |
 | `0x0065` | PAGE | 1 byte | Screen/page number for horizontal scroll |
 | `0x0062` | GAME_MODE | 1 byte | Game mode |
 | `0x003A` | START_TIMER | 1 byte | Start timer |
-| `0x00C5` | BOSS_FACING | 1 byte | Boss facing direction (0/non-zero) |
+| `0x00C5` | BOSS_FACING | 1 byte | Boss facing direction |
 | `0x00BC` | BOSS_ATTACK | 1 byte | Boss attack state (cycles 0-9) |
 | `0x00E4` | BOSS_ACTIVE | 1 byte | Boss active (0=inactive, 1=active, 0x7F=died) |
 | `0x03B1` | KILL_COUNTER | 1 byte | Total enemies defeated (monotonic, wraps at 255) |
@@ -75,7 +84,7 @@ DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 | `0x04A5` | BOSS_HP | 1 byte | Boss health (0-48) |
 | `0x005F` | FLOOR | 1 byte | Current stage/floor level |
 
-### Array addresses (14 arrays = 48 individual bytes)
+### Array addresses
 
 | Name | Slots | Addresses | Description |
 |---|---|---|---|
@@ -90,11 +99,9 @@ DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 | KNIFE_Y | 4 | `0x03D0`–`0x03D3` | Knife projectile Y positions |
 | KNIFE_STATE | 4 | `0x03EC`–`0x03EF` | Knife state (`0x00`=inactive, `0x11`=right, `0x01`=left) |
 | KNIFE_THROW_SEQ | 4 | `0x03F0`–`0x03F3` | Knife throw sequence counter |
-| SCORE_DIGITS | 6 | `0x0531`–`0x0536` | BCD-encoded score digits (low nibble 0-9) |
+| SCORE_DIGITS | 6 | `0x0531`–`0x0536` | BCD-encoded score digits |
 | TOP_SCORE_DIGITS | 6 | `0x0501`–`0x0506` | BCD-encoded top score digits |
 | TIMER_DIGITS | 4 | `0x0390`–`0x0393` | BCD-encoded timer digits |
-
-**Total: 66 unique RAM addresses** (18 scalar + 48 array bytes)
 
 ---
 
@@ -102,8 +109,8 @@ DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 
 | Property | Value |
 |---|---|
-| STATE_DIM | 99 |
-| Type | `[f32; 99]` |
+| STATE_DIM | 106 |
+| Type | `[f32; 106]` |
 | Source | NES RAM (66 addresses, processed/normalized into features) |
 | Includes | Player pos/HP/pose/state, enemy positions/types/energy/facing/pose/attack, knife positions/state/throw_seq, floor, boss HP/attack/active, kill counter, timer, score digits |
 
@@ -131,82 +138,73 @@ DQN reinforcement learning agent for Kung Fu Master (Spartan X) on NES.
 
 ---
 
-## Network Architecture
+## Training Modes
 
-| Component | Detail |
-|---|---|
-| Framework | candle (Hugging Face ML for Rust) |
-| Input | 99 features (f32) |
-| Hidden 1 | Linear(99 → hidden_size) + ReLU |
-| Hidden 2 | Linear(hidden_size → hidden_size) + ReLU |
-| Dueling Value Stream | Linear → ReLU → Linear → 1 scalar |
-| Dueling Advantage Stream | Linear → ReLU → Linear → 13 Q-values |
-| Output | Q-values for 13 actions |
-| Loss | Huber loss (smooth L1) |
-| Optimizer | AdamW |
-| Target update | Soft update (tau=0.005) |
-| Gradient clipping | Yes (max_grad_norm) |
+### PPO Training (`train` / `ppo` / no subcommand — default)
 
-### PPO Architecture
-
-The PPO agent uses a simpler actor-critic architecture with 3-layer MLPs:
-
-```
-State [f32; 99]
-    │
-    ├──→ Actor (policy): fc1 → ReLU → fc2 → ReLU → fc3 → logits(13 actions)
-    │                                     (hidden_size=256 default)
-    │
-    └──→ Critic (value): fc1 → ReLU → fc2 → ReLU → fc3 → value V(s) (1 scalar)
-                                              (hidden_size=256 default)
+```bash
+cargo run --release -- train --rom kungfu.nes --timesteps 2000000 --num-envs 11
 ```
 
-**Actor network** (`src/ppo.rs:61-81`):
-- 3 fully connected layers: STATE_DIM → hidden → hidden → Action::COUNT
-- ReLU activation between layers
-- Output: raw logits for all 13 actions
+| Flag | Default | Description |
+|---|---|---|
+| `--rom` | `kungfu.nes` | Path to NES ROM |
+| `--timesteps` | 60,000,000 | Total training timesteps |
+| `--num-envs` | 11 | Parallel vector envs (worker threads) |
+| `--frame-skip` | 2 | Frames between agent decisions |
+| `--checkpoint-dir` | `checkpoints_ppo/` | Directory for saving checkpoints |
+| `--resume` | (none) | Path to `.safetensors` model file to resume from |
+| `--cpu` | false | Force CPU only |
+| `--no-clock` | false | Disable emulator clock |
+| `--real-time` | false | Run in real-time (audio sync) |
+| `--start-floor` | 0 | Start on floor 1-5 (0 = normal floor-1 start) |
+| `--lr` | 0.0003 | Base learning rate |
+| `--random-start` | false | Randomly pick a start floor (1..=5); overrides `--start-floor` |
+| `--floor-progression` | false | On episode death, advance floor: 1→2→3→4→5→0(full game) |
 
-**Critic network** (`src/ppo.rs:84-104`):
-- 3 fully connected layers: STATE_DIM → hidden → hidden → 1
-- ReLU activation between layers
-- Output: state value V(s) (single scalar)
+### Play PPO Model (`play-ppo`)
 
-**PPO training** (`src/ppo.rs:259-349`):
-- Clipped surrogate objective with clip_range=0.2
-- Generalized Advantage Estimation (GAE) with gamma=0.99, lambda=0.95
-- Multiple epochs (default 4) over minibatches
-- Entropy bonus (ent_coef=0.01) and value loss (vf_coef=0.5)
+```bash
+cargo run --release -- play-ppo --rom kungfu.nes --model checkpoints_ppo/ppo_best.safetensors
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--model` | (required) | Path to `.safetensors` model file |
+| `--episodes` | 5 | Number of episodes to play |
+| `--frame-skip` | 2 | Frames between agent decisions |
+| `--cpu` | false | Force CPU only |
+
+### Manual Play (`manual`)
+
+```bash
+cargo run --release -- manual --rom kungfu.nes
+```
+
+Arrows: Move | Z: B (Punch) | X: A (Kick) | A: Select | S: Start | Space: Pause | Esc: Quit
+
+### Random Baseline (`baseline`)
+
+```bash
+cargo run --release -- baseline --rom kungfu.nes
+```
+
+### RAM Explorer (`explore`)
+
+```bash
+cargo run --release -- explore --rom kungfu.nes
+```
 
 ---
 
-## Training Modes
+## Max Practical Workers
 
-### Single Environment (`train`)
-```
-cargo run --release -- train --rom kungfu.nes --timesteps 2000000
-```
-- 1 NES emulator instance
-- Headless by default (no `--render`)
-- GPU (CUDA) by default on Linux
-
-### Parallel Environment (`train-parallel`)
-```
-cargo run --release -- train-parallel --rom kungfu.nes --timesteps 2000000 --workers 8
-```
-- Multiple NES emulator instances on separate CPU threads
-- Default workers: `available_parallelism() - 1` (min 2)
-- On 12-core machine: default 11 workers
-- Shared model weights via `Arc<RwLock<WeightSnapshot>>`
-- Central replay buffer, workers push transitions
-- GPU for model inference/training, CPU for emulator stepping
-
-### Max practical workers
 | Hardware | Recommended workers |
 |---|---|
-| 12 cores (this machine) | 8-11 |
+| 12 cores (this machine) | 11 (default) |
 | General rule | CPU cores − 1 |
 
-GPU does not increase the worker limit — emulator stepping is CPU-bound. The DQN model is small enough that GPU VRAM is not a bottleneck.
+GPU does not increase the worker limit — emulator stepping is CPU-bound. The PPO model is small enough that GPU VRAM is not a bottleneck.
 
 ---
 
@@ -226,46 +224,55 @@ Your machine: RTX 4070 Ti, 12GB VRAM, power capped at 150W. CUDA available.
 ```bash
 cd /home/kenpeter/work/kungfu-nes
 
-# Headless training, single env, GPU
-cargo run --release -- train --rom kungfu.nes --timesteps 2000000
+# Headless PPO training, GPU, 11 envs, 2M steps
+cargo run --release -- train --rom kungfu.nes --timesteps 2000000 --num-envs 11
 
-# Headless training, parallel, 8 workers, GPU
-cargo run --release -- train-parallel --rom kungfu.nes --timesteps 2000000 --workers 8
+# Resume from a checkpoint file
+cargo run --release -- train --rom kungfu.nes --timesteps 6000000 --num-envs 11 \
+  --checkpoint-dir checkpoints_ppo \
+  --resume checkpoints_ppo/ppo_step_4450567.safetensors
 
-# Training with render window
-cargo run --release -- train --render --rom kungfu.nes --timesteps 2000000
-
-# CPU-only training
-cargo run --release -- train --cpu --rom kungfu.nes --timesteps 2000000
-
-# Play with trained model
-cargo run --release -- play --rom kungfu.nes --model checkpoints/best.safetensors
+# Play with trained model (windowed)
+cargo run --release -- play-ppo --rom kungfu.nes --model checkpoints_ppo/ppo_best.safetensors
 
 # Manual play (keyboard)
 cargo run --release -- manual --rom kungfu.nes
+
+# Random baseline (10 episodes)
+cargo run --release -- baseline --rom kungfu.nes
 ```
 
 ---
 
-## Checkpoints (saved in `--checkpoint-dir`, default `checkpoints/`)
+## Checkpoints (saved in `--checkpoint-dir`, default `checkpoints_ppo/`)
 
 | File | Description |
 |---|---|
-| `best.safetensors` | Best model (100-episode avg reward during training) |
-| `eval_best.safetensors` | Best model (periodic greedy eval) |
-| `model.safetensors` | Current online network |
-| `target.safetensors` | Target network |
-| `optimizer.json` | Optimizer hyperparameters (for resume) |
-| `replay.bin` | Experience replay buffer |
-| `meta.json` | Training progress (episode, epsilon, steps) |
+| `ppo_final.safetensors` | Final model at end of training run |
+| `ppo_best.safetensors` | Best model (highest episode return during training) |
+| `ppo_step_XXXXXXX.safetensors` | Periodic checkpoint every N steps |
+| `ppo_meta.json` | Training progress (episode, steps, best return) |
 
-Resume: `--resume <directory>`
+Resume: `--resume <path to .safetensors file>` (must be a file path, not a directory)
 
 ---
 
-## Reward Shaping
+## Training Results — Completed Run
 
-Custom reward function: score points, damage enemies, complete floors, beat the boss. Full details in `src/env.rs` RewardConfig.
+| Metric | Value |
+|---|---|
+| Algorithm | PPO |
+| Total steps | 6,000,005 |
+| Starting step | 4,450,567 |
+| Steps added | ~1,550,000 |
+| Runtime | 29 minutes (1,737s) |
+| Best episode return | 427.5 |
+| Total episodes | 4,773 |
+| Final checkpoint | `checkpoints_ppo/ppo_final.safetensors` |
+| Best checkpoint | `checkpoints_ppo/ppo_best.safetensors` |
+| GPU | RTX 4070 Ti @ 150W power cap |
+| Envs | 11 parallel |
+| Frame skip | 2 |
 
 ---
 
@@ -273,23 +280,23 @@ Custom reward function: score points, damage enemies, complete floors, beat the 
 
 | File | Purpose |
 |---|---|
-| `src/main.rs` | Entry point (train/play/manual/baseline/explore/train-parallel) |
-| `src/lib.rs` | Crate root, `STATE_DIM = 99`, `Features = [f32; 99]` |
-| `src/dqn.rs` | DQN agent, dueling network, replay buffer, Double DQN training step |
+| `src/main.rs` | Entry point (train/play-ppo/manual/baseline/explore) |
+| `src/lib.rs` | Crate root, `STATE_DIM = 106`, `Features = [f32; 106]` |
+| `src/ppo.rs` | PPO agent, attention layer, training loop, PpoArgs/PlayPpoArgs |
 | `src/env.rs` | NES emulator wrapper, RAM map constants, action enum, reward config |
-| `src/eval.rs` | Evaluation loop |
-| `src/train_parallel.rs` | Multi-worker parallel training |
 | `src/audio.rs` | Audio output |
+| `ab.md` | This architecture reference |
 | `RAM_MAP.md` | Full RAM address documentation |
 
 ---
 
-## Key Implementation Details
+## Reward Shaping
 
-- **Double DQN:** Online net selects action, target net evaluates Q-value (reduces overestimation bias)
-- **Experience replay:** `VecDeque` buffer, random sampling for training batches
-- **Train frequency:** `train_step()` only runs every `train_freq` steps, after `learn_start` transitions in buffer
-- **Target network:** Soft update with tau=0.005
-- **Epsilon-greedy:** Exploration rate decays over training
-- **Frame skip:** Configurable (default 4 frames between agent decisions)
-- **Checkpointing:** Full state including optimizer, replay buffer, and metadata for resume
+Custom reward function: score points, damage enemies, complete floors, beat the boss. Full details in `src/env.rs` RewardConfig.
+
+Key knobs:
+- `boss_damage_multiplier: 6.0` (raised to encourage boss engagement over avoidance)
+- `knife_dodge_bonus: 2.0` (encourages jumping over low knives)
+- `death_penalty: -75.0`
+- `time_penalty: -0.002` per frame
+- `floor_completion_bonus: 20.0`

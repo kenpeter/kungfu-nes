@@ -6,7 +6,7 @@ use candle_nn::{AdamW, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMa
 use clap::Parser;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -40,18 +40,18 @@ pub struct PpoConfig {
 impl Default for PpoConfig {
     fn default() -> Self {
         Self {
-            hidden_size: 256,
+            hidden_size: 512,
             gamma: 0.99,
             gae_lambda: 0.95,
             clip_range: 0.2,
             vf_coef: 0.5,
-            ent_coef: 0.01,
+            ent_coef: 0.02,
             max_grad_norm: 0.5,
-            lr: 3e-4,
+            lr: 1e-3,
             weight_decay: 1e-5,
-            epochs: 4,
+            epochs: 6,
             minibatch_size: 256,
-            rollout_len: 2048,
+            rollout_len: 4096,
             total_timesteps: 2_000_000,
         }
     }
@@ -539,18 +539,11 @@ pub struct PpoArgs {
     #[arg(long, default_value_t = 0)]
     pub start_floor: u8,
     /// Base learning rate, linearly decayed to 10% by `--timesteps`.
-    /// Raise this for curriculum stages on a new floor (the decay factor
-    /// at a resumed step count can otherwise collapse the effective rate).
     #[arg(long, default_value = "0.0003")]
     pub lr: f64,
-    /// Anti-forgetting rehearsal rate per earlier floor: total rehearsal
-    /// share = min(50%, this × (start_floor − 1)), split uniformly among
-    /// earlier floors. 0.0 = off. Ignored for start floors 0 and 1.
-    #[arg(long, default_value = "0.0")]
-    pub rehearsal_per_floor_prob: f64,
-    /// Gated curriculum: train on `--start-floor`, and advance to the next
-    /// floor only after ≥80% of eval episodes reach it (no step limit per
-    /// floor; retries add 1M steps). After floor 5, train the full game.
+    /// Curriculum training: start at floor 1 and advance to the next floor
+    /// (1→2→3→4→5→0/full game) on every episode death. Trains start-to-end
+    /// sequentially instead of random floor selection.
     #[arg(long, default_value_t = false)]
     pub curriculum: bool,
 }
@@ -569,7 +562,6 @@ impl Default for PpoArgs {
             real_time: false,
             start_floor: 0,
             lr: 3e-4,
-            rehearsal_per_floor_prob: 0.0,
             curriculum: false,
         }
     }
@@ -612,84 +604,6 @@ enum VecCmd {
     /// Reset the worker's env onto the given game floor (0 = normal start).
     Reset(u8),
     Step(Action),
-}
-
-/// Curriculum gate: a floor counts as clean when at least this fraction
-/// of evaluation episodes reach the next floor.
-const CLEAN_THRESHOLD: f64 = 0.80;
-const EVAL_EPISODES: usize = 20;
-const STAGE_RETRY_STEPS: u64 = 1_000_000;
-
-/// First training chunk for a curriculum stage on `floor` (0 = full game).
-fn stage_initial_steps(floor: u8) -> u64 {
-    match floor {
-        2 => 4_000_000,
-        0 => 3_000_000,
-        _ => 2_000_000,
-    }
-}
-
-fn is_clean(rate: f64) -> bool {
-    rate >= CLEAN_THRESHOLD
-}
-
-/// Play `episodes` stochastic episodes starting on `floor` and return the
-/// fraction that reached a later floor (floor byte changed from its start
-/// value; for floor 5 that includes wrapping to the full-game loop).
-fn eval_clean_rate(
-    agent: &mut PpoAgent,
-    rom: &Path,
-    floor: u8,
-    episodes: usize,
-    frame_skip: u32,
-) -> Result<f64> {
-    let cfg = EnvConfig {
-        frame_skip,
-        sticky_action_prob: 0.0,
-        start_floor: floor,
-        ..Default::default()
-    };
-    let mut env = NesEnv::new(rom.to_path_buf(), true, cfg, RewardConfig::default())?;
-    let mut clean = 0usize;
-    for _ in 0..episodes {
-        let mut state = env.reset()?;
-        let start_byte = env.prev_state.floor;
-        let mut reached_next = false;
-        for _ in 0..40_000 {
-            let (idx, _, _) = agent.act(&state, false)?;
-            let r = env.step(Action::from_index(idx))?;
-            state = r.state;
-            if r.playing && env.prev_state.floor != start_byte {
-                reached_next = true;
-            }
-            if r.done {
-                break;
-            }
-        }
-        if reached_next {
-            clean += 1;
-        }
-    }
-    Ok(clean as f64 / episodes.max(1) as f64)
-}
-
-/// Pick the floor for an episode reset (anti-forgetting rehearsal).
-/// `per_floor_prob` is the rehearsal share *per earlier floor*: total
-/// rehearsal probability grows with the number of earlier floors
-/// (`per_floor_prob × (primary - 1)`), capped at 50% so the stage's new
-/// floor always keeps at least half of episodes. Rehearsal episodes choose
-/// uniformly among earlier floors `1..primary`. Primary ≤ 1 (floor 1 or
-/// full-game stage) always returns itself.
-fn pick_reset_floor(rng: &mut SmallRng, primary: u8, per_floor_prob: f64) -> u8 {
-    if primary <= 1 || per_floor_prob <= 0.0 {
-        return primary;
-    }
-    let total_rehearsal = (per_floor_prob * (primary - 1) as f64).min(0.5);
-    if rng.random::<f64>() < total_rehearsal {
-        rng.random_range(1..primary)
-    } else {
-        primary
-    }
 }
 
 enum VecOut {
@@ -773,73 +687,6 @@ fn save_meta(dir: &Path, total_steps: u64, best_ep_return: f64, episode: u64) ->
 /// cumulative counts (seeded from this file via `load_floor_steps`) because
 /// rehearsal resets mix floors within a run. Updated at stage start, every
 /// checkpoint save, and stage end.
-fn log_curriculum_progress(
-    dir: &Path,
-    floor: u8,
-    steps_on_floor: u64,
-    total_steps: u64,
-    episode: u64,
-    avg100: Option<f64>,
-    status: &str,
-) -> Result<()> {
-    let path = dir.join("curriculum_log.json");
-    let mut root: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|v: &serde_json::Value| v["floors"].is_object())
-        .unwrap_or_else(|| serde_json::json!({ "floors": {} }));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key = floor.to_string();
-    let floors = root["floors"].as_object_mut().expect("checked above");
-    let entry = floors.entry(key).or_insert_with(|| {
-        serde_json::json!({
-            "floor": floor,
-            "first_step": total_steps,
-            "avg100_latest": null,
-        })
-    });
-    let first_step = entry["first_step"].as_u64().unwrap_or(total_steps);
-    let avg100_latest = avg100
-        .or_else(|| entry["avg100_latest"].as_f64())
-        .map(serde_json::Value::from);
-    *entry = serde_json::json!({
-        "floor": floor,
-        "first_step": first_step,
-        "last_step": total_steps,
-        "steps_on_floor": steps_on_floor,
-        "episode_latest": episode,
-        "avg100_latest": avg100_latest,
-        "status": status,
-        "updated_at_unix": now,
-    });
-    std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-    Ok(())
-}
-
-/// Seed per-floor cumulative step counts from an existing ledger, if any.
-fn load_floor_steps(dir: &Path) -> HashMap<u8, u64> {
-    let mut out = HashMap::new();
-    if let Some(v) = std::fs::read_to_string(dir.join("curriculum_log.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-    {
-        if let Some(floors) = v["floors"].as_object() {
-            for (k, entry) in floors {
-                if let (Ok(floor), Some(steps)) = (
-                    k.parse::<u8>(),
-                    entry["steps_on_floor"].as_u64(),
-                ) {
-                    out.insert(floor, steps);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn load_meta(path: &Path) -> Option<(u64, f64, u64)> {
     let data = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&data).ok()?;
@@ -903,29 +750,23 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
         }
     }
 
-    // Curriculum state: current gated floor (0 = full game) and targets.
-    let mut current_floor = args.start_floor;
-    let mut effective_target = args.timesteps;
-    let mut stage_target = if args.curriculum && current_floor >= 1 {
-        total_steps + stage_initial_steps(current_floor)
+    // Pick start floor: --curriculum starts at floor 1 and advances on death;
+    // otherwise use --start-floor (0 = normal floor-1 start).
+    let mut current_floor = if args.curriculum {
+        if args.start_floor > 0 {
+            args.start_floor
+        } else {
+            1
+        }
     } else {
-        effective_target
+        args.start_floor
     };
     if args.curriculum {
-        eprintln!(
-            "Curriculum: gated floors from {} (clean >= {:.0}% of {} eval episodes, no step limit per floor)",
-            current_floor,
-            CLEAN_THRESHOLD * 100.0,
-            EVAL_EPISODES
-        );
+        eprintln!("Curriculum start floor: {current_floor} (advances 1→2→3→4→5→0 on death)");
     }
 
-    // Spawn vector-env workers and reset them all.
     anyhow::ensure!(args.start_floor <= 5, "--start-floor must be 0..=5");
-    anyhow::ensure!(
-        (0.0..=1.0).contains(&args.rehearsal_per_floor_prob),
-        "--rehearsal-per-floor-prob must be 0.0..=1.0"
-    );
+
     let env_config = EnvConfig {
         frame_skip: args.frame_skip,
         start_floor: args.start_floor,
@@ -955,14 +796,8 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
         cmd_txs.push(cmd_tx);
         out_rxs.push(out_rx);
     }
-    // Rehearsal resets: each worker's current episode floor, and the
-    // cumulative per-floor step counts for the ledger (seeded from disk).
-    let mut reset_rng = SmallRng::from_os_rng();
-    let mut floor_steps = load_floor_steps(&args.checkpoint_dir);
-    floor_steps.entry(current_floor).or_insert(0);
-    let mut worker_floor: Vec<u8> = (0..num_envs)
-        .map(|_| pick_reset_floor(&mut reset_rng, current_floor, args.rehearsal_per_floor_prob))
-        .collect();
+    // All workers start on the chosen floor (current_floor from --start-floor or --random-start).
+    let mut worker_floor: Vec<u8> = vec![current_floor; num_envs];
 
     let mut states: Vec<Features> = Vec::with_capacity(num_envs);
     for i in 0..num_envs {
@@ -979,24 +814,13 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     let mut last_save: u64 = total_steps;
     let t_start = Instant::now();
 
-    // Apply the decayed LR for the resumed step count immediately, so the
-    // first rollout already trains at this stage's effective rate (instead
-    // of one rollout at the undecayed base rate).
+    // Apply the decayed LR for the resumed step count immediately.
     let progress0 = (total_steps as f64 / args.timesteps.max(1) as f64).min(1.0);
     agent.optimizer.set_learning_rate(config.lr * (1.0 - 0.9 * progress0));
     let mut last_avg100 = 0.0f64;
-    log_curriculum_progress(
-        &args.checkpoint_dir,
-        current_floor,
-        floor_steps[&current_floor],
-        total_steps,
-        episode,
-        None,
-        "training",
-    )?;
 
-    while total_steps < effective_target || (args.curriculum && (1..=5).contains(&current_floor)) {
-        let remaining = effective_target.saturating_sub(total_steps) as usize;
+    while total_steps < args.timesteps {
+        let remaining = args.timesteps.saturating_sub(total_steps) as usize;
         let rollout_target = if remaining == 0 {
             config.rollout_len * num_envs
         } else {
@@ -1044,12 +868,14 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                         best_ep_return = ep_return[i];
                         agent.save(&args.checkpoint_dir.join("ppo_best.safetensors"))?;
                     }
-                    *floor_steps.entry(worker_floor[i]).or_insert(0) += ep_len[i];
                     ep_return[i] = 0.0;
                     ep_len[i] = 0;
-                    worker_floor[i] =
-                        pick_reset_floor(&mut reset_rng, current_floor, args.rehearsal_per_floor_prob);
-                    cmd_txs[i].send(VecCmd::Reset(worker_floor[i]))?;
+                    if args.curriculum {
+                        let prev_floor = current_floor;
+                        current_floor = if current_floor >= 5 { 0 } else { current_floor + 1 };
+                        eprintln!("Floor {prev_floor} died — advancing to floor {current_floor}");
+                    }
+                    cmd_txs[i].send(VecCmd::Reset(current_floor))?;
                     match out_rxs[i].recv()? {
                         VecOut::Reset(f) => states[i] = f,
                         VecOut::Step(_) => anyhow::bail!("vec-env {i} replied Step to Reset"),
@@ -1109,55 +935,6 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
             .optimizer
             .set_learning_rate(config.lr * (1.0 - 0.9 * progress));
 
-        // Curriculum gate: at the stage target, evaluate the current
-        // floor. Advance only when clean; otherwise extend by 1M steps
-        // and repeat — no step limit per floor.
-        if args.curriculum && (1..=5).contains(&current_floor) && total_steps >= stage_target {
-            let rate = eval_clean_rate(
-                &mut agent,
-                &args.rom,
-                current_floor,
-                EVAL_EPISODES,
-                args.frame_skip,
-            )?;
-            eprintln!(
-                "GATE floor {} clean_rate={:.2} (need >= {:.2})",
-                current_floor, rate, CLEAN_THRESHOLD
-            );
-            if is_clean(rate) {
-                log_curriculum_progress(
-                    &args.checkpoint_dir,
-                    current_floor,
-                    floor_steps[&current_floor],
-                    total_steps,
-                    episode,
-                    None,
-                    "complete",
-                )?;
-                if current_floor == 5 {
-                    current_floor = 0;
-                    floor_steps.entry(0).or_insert(0);
-                    effective_target = total_steps + stage_initial_steps(0);
-                    eprintln!("floor 5 CLEAN — advancing to full game (target {effective_target})");
-                } else {
-                    let done_floor = current_floor;
-                    current_floor += 1;
-                    floor_steps.entry(current_floor).or_insert(0);
-                    stage_target = total_steps + stage_initial_steps(current_floor);
-                    eprintln!(
-                        "floor {} CLEAN — advancing to floor {} (stage target {stage_target})",
-                        done_floor, current_floor
-                    );
-                }
-            } else {
-                stage_target += STAGE_RETRY_STEPS;
-                eprintln!(
-                    "floor {} not clean — stage extended to {stage_target} (no step limit)",
-                    current_floor
-                );
-            }
-        }
-
         let avg_ret = if recent.is_empty() {
             0.0
         } else {
@@ -1172,17 +949,6 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
                     .join(format!("ppo_step_{total_steps}.safetensors")),
             )?;
             save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
-            for (f, steps) in &floor_steps {
-                log_curriculum_progress(
-                    &args.checkpoint_dir,
-                    *f,
-                    *steps,
-                    total_steps,
-                    episode,
-                    (*f == current_floor).then_some(avg_ret),
-                    "training",
-                )?;
-            }
             last_save = total_steps;
         }
         let fps = total_steps as f64 / t_start.elapsed().as_secs_f64();
@@ -1195,17 +961,6 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
 
     agent.save(&args.checkpoint_dir.join("ppo_final.safetensors"))?;
     save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
-    for (f, steps) in &floor_steps {
-        log_curriculum_progress(
-            &args.checkpoint_dir,
-            *f,
-            *steps,
-            total_steps,
-            episode,
-            (*f == current_floor).then_some(last_avg100),
-            if *f == current_floor { "complete" } else { "training" },
-        )?;
-    }
     eprintln!(
         "\n✅ PPO training complete. {total_steps} steps in {:.1}s",
         t_start.elapsed().as_secs_f64()
@@ -1424,8 +1179,6 @@ mod tests {
         assert_eq!(train.start_floor, 4);
         let train = PpoArgs::try_parse_from(["kungfu-rl", "--lr", "0.0007"]).unwrap();
         assert_eq!(train.lr, 7e-4);
-        let train = PpoArgs::try_parse_from(["kungfu-rl", "--curriculum"]).unwrap();
-        assert!(train.curriculum);
         let play = PlayPpoArgs::try_parse_from([
             "kungfu-rl",
             "--model",
@@ -1435,46 +1188,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(play.start_floor, 2);
-        assert_eq!(PlayPpoArgs::try_parse_from(["kungfu-rl", "--model", "m.safetensors"]).unwrap().start_floor, 0);
-    }
-
-    #[test]
-    fn curriculum_log_tracks_steps_per_floor() {
-        let dir = std::env::temp_dir().join(format!("ppo_curriculum_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Floor 2: two updates within one stage.
-        log_curriculum_progress(&dir, 2, 0, 1000, 10, Some(-20.0), "training").unwrap();
-        log_curriculum_progress(&dir, 2, 750, 1750, 25, Some(-12.0), "training").unwrap();
-        // Floor 3: a separate record starting at its own first step.
-        log_curriculum_progress(&dir, 3, 0, 2000, 30, Some(5.0), "complete").unwrap();
-
-        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let f2 = &v["floors"]["2"];
-        assert_eq!(f2["first_step"], 1000);
-        assert_eq!(f2["last_step"], 1750);
-        assert_eq!(f2["steps_on_floor"], 750);
-        assert_eq!(f2["avg100_latest"], -12.0);
-        assert_eq!(f2["status"], "training");
-        let f3 = &v["floors"]["3"];
-        assert_eq!(f3["first_step"], 2000);
-        assert_eq!(f3["steps_on_floor"], 0);
-        assert_eq!(f3["status"], "complete");
-
-        // Seeding from disk returns the cumulative counts.
-        let seeded = load_floor_steps(&dir);
-        assert_eq!(seeded[&2], 750);
-        assert_eq!(seeded[&3], 0);
-
-        // A corrupt ledger is discarded and recreated, not fatal.
-        std::fs::write(dir.join("curriculum_log.json"), "not json").unwrap();
-        log_curriculum_progress(&dir, 2, 5, 3000, 40, None, "training").unwrap();
-        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["floors"]["2"]["steps_on_floor"], 5);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            PlayPpoArgs::try_parse_from(["kungfu-rl", "--model", "m.safetensors"]).unwrap().start_floor,
+            0
+        );
     }
 
     #[test]
@@ -1513,178 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn train_ppo_rejects_invalid_floor_and_rehearsal_per_floor_prob() {
-        let dir = std::env::temp_dir().join(format!("ppo_invalid_test_{}", std::process::id()));
-        let mut args = PpoArgs::default();
-        args.cpu = true;
-        args.checkpoint_dir = dir.clone();
-        args.start_floor = 6;
-        assert!(train_ppo(&args).is_err());
-
-        let mut args = PpoArgs::default();
-        args.cpu = true;
-        args.checkpoint_dir = dir.clone();
-        args.rehearsal_per_floor_prob = 1.5;
-        assert!(train_ppo(&args).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn train_ppo_tiny_run_exercises_workers_rehearsal_and_ledger() {
-        // End-to-end on the real ROM: 2 workers, floor-2 stage with 50%
-        // rehearsal resets, tiny step budget. Exercises worker threads,
-        // mixed-floor resets, act_batch, GAE, update, and ledger writes.
-        let dir = std::env::temp_dir().join(format!("ppo_tiny_test_{}", std::process::id()));
-        let args = PpoArgs {
-            rom: PathBuf::from("kungfu.nes"),
-            timesteps: 12_000,
-            frame_skip: 2,
-            num_envs: 2,
-            checkpoint_dir: dir.clone(),
-            resume: None,
-            cpu: true,
-            no_clock: false,
-            real_time: false,
-            start_floor: 2,
-            lr: 3e-4,
-            rehearsal_per_floor_prob: 0.5,
-            curriculum: false,
-        };
-        train_ppo(&args).unwrap();
-
-        assert!(dir.join("ppo_final.safetensors").exists());
-        assert!(dir.join("ppo_meta.json").exists());
-        let text = std::fs::read_to_string(dir.join("curriculum_log.json")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let total_on_floors: u64 = v["floors"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(|e| e["steps_on_floor"].as_u64())
-            .sum();
-        assert!(total_on_floors > 0, "ledger must record mixed-floor steps: {text}");
-        assert_eq!(v["floors"]["2"]["status"], "complete");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rehearsal_pick_stays_on_primary_or_earlier_floors() {
-        let mut rng = SmallRng::from_seed([7; 32]);
-        // Off: always the primary floor.
-        for _ in 0..200 {
-            assert_eq!(pick_reset_floor(&mut rng, 2, 0.0), 2);
-        }
-        // Per-floor rate 1.0 on floor 5: total rehearsal caps at 50%, so
-        // roughly half the picks are the primary floor, half earlier floors.
-        let mut primary = 0;
-        for _ in 0..1000 {
-            let f = pick_reset_floor(&mut rng, 5, 1.0);
-            assert!((1..=5).contains(&f), "picked {f}");
-            if f == 5 {
-                primary += 1;
-            }
-        }
-        assert!((400..600).contains(&primary), "primary count {primary}");
-        // Floor 1 / full-game stages have nothing earlier to rehearse.
-        for _ in 0..50 {
-            assert_eq!(pick_reset_floor(&mut rng, 1, 1.0), 1);
-            assert_eq!(pick_reset_floor(&mut rng, 0, 1.0), 0);
-        }
-        // Dynamic growth at per-floor 0.2: floor 2 (one earlier floor)
-        // rehearses 20% → ~80% primary; floor 5 caps total rehearsal at
-        // 50% → ~50% primary.
-        let mut p2 = 0;
-        for _ in 0..1000 {
-            if pick_reset_floor(&mut rng, 2, 0.2) == 2 {
-                p2 += 1;
-            }
-        }
-        assert!((700..900).contains(&p2), "floor2 primary count {p2}");
-        let mut p5 = 0;
-        for _ in 0..1000 {
-            if pick_reset_floor(&mut rng, 5, 0.2) == 5 {
-                p5 += 1;
-            }
-        }
-        assert!((400..600).contains(&p5), "floor5 primary count {p5}");
-    }
-
-    /// Every stage's episode split at the curriculum's per-floor rate 0.2:
-    /// rehearsal total grows 20% → 40% → 50% (cap) as earlier floors
-    /// accumulate, split evenly among them; the new floor keeps ≥50%.
-    #[test]
-    fn rehearsal_portions_by_stage() {
-        // (primary, expected % per floor 1..=primary): rehearsal floors
-        // first (uniform), primary last.
-        let cases: &[(u8, &[f64])] = &[
-            (2, &[20.0, 80.0]),
-            (3, &[20.0, 20.0, 60.0]),
-            (4, &[16.7, 16.7, 16.7, 50.0]),
-            (5, &[12.5, 12.5, 12.5, 12.5, 50.0]),
-        ];
-        for &(primary, expected) in cases {
-            let mut rng = SmallRng::from_seed([11; 32]);
-            let draws = 20_000;
-            let mut counts = vec![0u64; primary as usize];
-            for _ in 0..draws {
-                counts[(pick_reset_floor(&mut rng, primary, 0.2) - 1) as usize] += 1;
-            }
-            for (i, &want) in expected.iter().enumerate() {
-                let got = counts[i] as f64 / draws as f64 * 100.0;
-                assert!(
-                    (got - want).abs() <= 2.0,
-                    "stage floor {primary}: floor {} share {got:.1}% != expected {want}%",
-                    i + 1
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn curriculum_gate_threshold_and_stage_budgets() {
-        assert!(is_clean(0.80));
-        assert!(is_clean(1.0));
-        assert!(!is_clean(0.799));
-        assert!(!is_clean(0.0));
-        assert_eq!(stage_initial_steps(2), 4_000_000);
-        assert_eq!(stage_initial_steps(3), 2_000_000);
-        assert_eq!(stage_initial_steps(5), 2_000_000);
-        assert_eq!(stage_initial_steps(0), 3_000_000);
-    }
-
-    #[test]
-    fn eval_clean_rate_returns_a_fraction() {
-        // Real-ROM smoke test of the gate evaluator on EVERY gated floor:
-        // episodes run, reset onto that floor, and the reached-next-floor
-        // accounting produces a valid fraction (count/episodes). An
-        // untrained agent is expected to be well below the 80% gate on
-        // each floor — the gate must hold it there.
-        let device = Device::Cpu;
-        let mut agent = PpoAgent::new(&device, PpoConfig::default()).unwrap();
-        for floor in 2..=5u8 {
-            let episodes = 2;
-            let rate = eval_clean_rate(
-                &mut agent,
-                &PathBuf::from("kungfu.nes"),
-                floor,
-                episodes,
-                2,
-            )
-            .unwrap();
-            assert!((0.0..=1.0).contains(&rate), "floor {floor} rate {rate}");
-            assert!(
-                ((rate * episodes as f64) - (rate * episodes as f64).round()).abs() < 1e-6,
-                "floor {floor} rate {rate} is not a count/{episodes} fraction"
-            );
-            // Untrained: at most 1 of 2 episodes can clean a floor it has
-            // never trained on, so the 80% gate must hold on every floor.
-            assert!(rate <= 0.5, "floor {floor}: untrained rate {rate}");
-        }
-    }
-
-    #[test]
     fn ppo_args_default_is_ppo_on_kungfu() {
         let args = PpoArgs::default();
         assert_eq!(args.rom, PathBuf::from("kungfu.nes"));
@@ -1694,7 +1239,17 @@ mod tests {
         assert_eq!(args.checkpoint_dir, PathBuf::from("checkpoints_ppo"));
         assert_eq!(args.start_floor, 0); // 0 = normal floor-1 start
         assert_eq!(args.lr, 3e-4);
-        assert_eq!(args.rehearsal_per_floor_prob, 0.0);
-        assert!(!args.curriculum);
+        assert!(!args.curriculum); // default: use --start-floor, not curriculum
+    }
+
+    #[test]
+    fn ppo_args_curriculum_flag() {
+        // Test that curriculum can be parsed from CLI
+        let args = PpoArgs::try_parse_from(["kungfu-rl", "--curriculum"]).unwrap();
+        assert!(args.curriculum, "curriculum should be true");
+
+        // Test that curriculum defaults to false
+        let args2 = PpoArgs::default();
+        assert!(!args2.curriculum, "curriculum defaults to false");
     }
 }

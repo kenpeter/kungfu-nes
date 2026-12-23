@@ -1450,10 +1450,15 @@ impl NesEnv {
                 self.progress_best = 0;
                 return reward;
             }
+            // cur.floor is the raw 0-based RAM byte (0=floor1, 1=floor2, …).
+            // Per RAM_MAP.md, odd game floors scroll right and even scroll left,
+            // so byte parity is opposite to game-floor parity:
+            //   byte even  (game floor odd)  → scroll right → cur - start
+            //   byte odd   (game floor even) → scroll left  → start - cur
             let progress = if cur.floor.is_multiple_of(2) {
-                self.progress_start_global_x - cur_global_x
-            } else {
                 cur_global_x - self.progress_start_global_x
+            } else {
+                self.progress_start_global_x - cur_global_x
             };
             let mut delta_raw = 0;
             let mut delta_used = 0;
@@ -1470,9 +1475,11 @@ impl NesEnv {
             }
             if self.debug_move {
                 let dir = if cur.floor.is_multiple_of(2) {
-                    "L"
-                } else {
+                    // byte even → game floor odd → scrolls right
                     "R"
+                } else {
+                    // byte odd → game floor even → scrolls left
+                    "L"
                 };
                 eprintln!(
                     "[move] floor={} dir={} | page={} x=0x{:02X} g={} start={} progress={} best={} -> {} | delta_raw={} delta_used={} reward_add={:.3}",
@@ -1615,10 +1622,12 @@ mod tests {
             assert_eq!(env.prev_state.score, 0, "game floor {game_floor}");
             assert!(env.prev_state.player_hp != 0xFF && env.prev_state.player_hp > 0);
 
+            // byte even (game floor odd) scrolls right → move Right;
+            // byte odd (game floor even) scrolls left → move Left.
             let progress = if byte.is_multiple_of(2) {
-                Action::Left
-            } else {
                 Action::Right
+            } else {
+                Action::Left
             };
             let mut seen_expected = false;
             for _ in 0..600 {
@@ -1679,10 +1688,12 @@ mod tests {
             assert_eq!(env.prev_state.floor, byte, "stage floor {game_floor}");
             assert_eq!(env.prev_state.score, 0, "stage floor {game_floor} must start clean");
 
+            // byte even (game floor odd) scrolls right → move Right;
+            // byte odd (game floor even) scrolls left → move Left.
             let progress = if byte.is_multiple_of(2) {
-                Action::Left
-            } else {
                 Action::Right
+            } else {
+                Action::Left
             };
             for _ in 0..150 {
                 let r = env.step(progress).unwrap();
