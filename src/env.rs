@@ -44,20 +44,20 @@ impl Default for RewardConfig {
             movement_reward_per_pixel: 0.15,
             max_movement_delta: 128,
             max_valid_movement_delta: 15,
-            floor_completion_bonus: 20.0,
+            floor_completion_bonus: 100.0,
             // Raised from 2.0 after the 2M-step run: the agent learned to
             // run past/away from bosses instead of fighting them (mean
             // |boss dx| ~40px, boss HP 48->22 over 1.5k boss frames, floor 1
             // never cleared). Stronger per-hit boss reward makes engaging
             // the boss clearly worth more than avoiding him.
-            boss_damage_multiplier: 6.0,
+            boss_damage_multiplier: 10.0,
             // Bonus for jumping over a low inbound knife (see
             // `knife_jump_dodge_reward`). Without it the policy never jumps:
             // measured jump response to low knives was 1.8% vs 76.5% correct
             // crouch response to high knives.
             knife_dodge_bonus: 2.0,
-            time_penalty: -0.002,
-            death_penalty: -75.0,
+            time_penalty: -0.005,
+            death_penalty: -100.0,
             max_energy_drop: 4,
         }
     }
