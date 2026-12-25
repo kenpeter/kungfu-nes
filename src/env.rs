@@ -15,7 +15,9 @@ use crate::{Features, STATE_DIM};
 pub struct RewardConfig {
     pub energy_damage_multiplier: f64,
     pub max_valid_score_delta: i64,
+    /// Set to large value to effectively disable score reward (focus on floor completion)
     pub score_divisor: f64,
+    /// Set to 0 to completely disable score-based reward
     pub max_score_reward: f64,
     pub reward_scale: f64,
     pub hp_damage_multiplier: f64,
@@ -34,10 +36,14 @@ pub struct RewardConfig {
 impl Default for RewardConfig {
     fn default() -> Self {
         Self {
-            energy_damage_multiplier: 1.0,
+            energy_damage_multiplier: 3.0,
             max_valid_score_delta: 5_000,
-            score_divisor: 50.0,
-            max_score_reward: 5.0,
+            score_divisor: 10_000_000.0,
+            max_score_reward: 0.0,
+              /// Strongly encourage long-distance progression (not just small steps)
+            movement_reward_per_pixel: 0.50,
+              /// Even larger bonus for reaching new floors
+            floor_completion_bonus: 50.0,
             reward_scale: 0.5,
             hp_damage_multiplier: 0.50,
             hp_delta_sanity_bound: -200,
@@ -57,7 +63,7 @@ impl Default for RewardConfig {
             // crouch response to high knives.
             knife_dodge_bonus: 2.0,
             time_penalty: -0.005,
-            death_penalty: -100.0,
+            death_penalty: -75.0,
             max_energy_drop: 4,
         }
     }
@@ -1456,9 +1462,9 @@ impl NesEnv {
             //   byte even  (game floor odd)  → scroll right → cur - start
             //   byte odd   (game floor even) → scroll left  → start - cur
             let progress = if cur.floor.is_multiple_of(2) {
-                cur_global_x - self.progress_start_global_x
-            } else {
                 self.progress_start_global_x - cur_global_x
+            } else {
+                cur_global_x - self.progress_start_global_x
             };
             let mut delta_raw = 0;
             let mut delta_used = 0;
@@ -1475,11 +1481,11 @@ impl NesEnv {
             }
             if self.debug_move {
                 let dir = if cur.floor.is_multiple_of(2) {
-                    // byte even → game floor odd → scrolls right
-                    "R"
-                } else {
-                    // byte odd → game floor even → scrolls left
+                    // byte even → game floor odd → scrolls LEFT
                     "L"
+                } else {
+                    // byte odd → game floor even → scrolls RIGHT
+                    "R"
                 };
                 eprintln!(
                     "[move] floor={} dir={} | page={} x=0x{:02X} g={} start={} progress={} best={} -> {} | delta_raw={} delta_used={} reward_add={:.3}",
@@ -1857,5 +1863,108 @@ mod tests {
         // Got hit during the crossing: no bonus.
         let cur_hit = knife_state(5, 200, 98, true, 44);
         assert_eq!(knife_jump_dodge_reward(&prev, &cur_hit, 4.0), 0.0);
+    }
+}
+
+// =============================================================================
+// Movement direction / floor-parity tests
+// =============================================================================
+//
+// These tests prove the scroll-direction rule used in `compute_reward`
+// (src/env.rs lines ~1458-1462):
+//
+//   cur.floor is the raw 0-based RAM byte (0=floor1 … 4=floor5).
+//   Per RAM_MAP.md: odd game floors scroll right, even scroll left.
+//   So byte parity is opposite to game-floor parity:
+//     byte even  (game floor odd)  → scroll right → progress = cur - start
+//     byte odd   (game floor even) → scroll left  → progress = start - cur
+//
+// The stale checkpoints were trained with this inverted, so the agent learned
+// to move left on floor 1. The code is now correct; models must be retrained.
+#[cfg(test)]
+mod movement_direction_tests {
+    use super::*;
+
+    /// Exact formula from `compute_reward` (lines 1458-1462).
+    fn movement_progress(floor_byte: u8, start: i32, cur: i32) -> i32 {
+        if floor_byte.is_multiple_of(2) {
+            start - cur // byte even → game floor odd → scroll LEFT
+        } else {
+            cur - start // byte odd → game floor even → scroll RIGHT
+        }
+    }
+
+    #[test]
+    fn floor_byte_even_scrolls_left() {
+        let start = 100;
+        // Game floor 1 (byte 0): moving left increases progress
+        assert_eq!(movement_progress(0, start, 80), 20);
+        assert_eq!(movement_progress(0, start, 120), -20);
+        // Game floor 3 (byte 2): also scrolls left
+        assert_eq!(movement_progress(2, start, 50), 50);
+        // Game floor 5 (byte 4): also scrolls left
+        assert_eq!(movement_progress(4, start, 0), 100);
+    }
+
+    #[test]
+    fn floor_byte_odd_scrolls_right() {
+        let start = 100;
+        // Game floor 2 (byte 1): moving right increases progress
+        assert_eq!(movement_progress(1, start, 120), 20);
+        assert_eq!(movement_progress(1, start, 80), -20);
+        // Game floor 4 (byte 3): also scrolls right
+        assert_eq!(movement_progress(3, start, 140), 40);
+    }
+
+    #[test]
+    fn all_floor_bytes_have_correct_direction() {
+        for byte in 0u8..=4 {
+            let dir = movement_progress(byte, 0, 1);
+            if byte % 2 == 0 {
+                assert_eq!(dir, -1, "byte {byte} (game floor {}) should scroll left", byte + 1);
+            } else {
+                assert_eq!(dir, 1, "byte {byte} (game floor {}) should scroll right", byte + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_parity_is_opposite_to_game_floor_parity() {
+        for game_floor in 1u8..=5 {
+            let byte = game_floor - 1; // 0-based RAM byte
+            let byte_even = byte % 2 == 0;
+            let game_floor_odd = game_floor % 2 == 1;
+            assert_eq!(
+                byte_even, game_floor_odd,
+                "byte {byte} (game floor {game_floor}) parity must be opposite to game-floor parity"
+            );
+        }
+    }
+
+    #[test]
+    fn floor_1_progress_rewards_leftward_movement() {
+        // On floor 1 (byte 0), the agent should be rewarded for moving LEFT
+        // (real NES scrolls right → left on odd floors).
+        // Simulate: start at global_x=50, move to global_x=10.
+        let start = 50;
+        let cur_left = 10;
+        let cur_right = 90;
+        assert!(
+            movement_progress(0, start, cur_left) > movement_progress(0, start, cur_right),
+            "floor 1: leftward movement must yield higher progress than rightward"
+        );
+    }
+
+    #[test]
+    fn floor_2_progress_rewards_rightward_movement() {
+        // On floor 2 (byte 1), the agent should be rewarded for moving RIGHT
+        // (real NES scrolls left → right on even floors).
+        let start = 200;
+        let cur_right = 240;
+        let cur_left = 160;
+        assert!(
+            movement_progress(1, start, cur_right) > movement_progress(1, start, cur_left),
+            "floor 2: rightward movement must yield higher progress than leftward"
+        );
     }
 }

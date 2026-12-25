@@ -1,0 +1,57 @@
+{
+  "model": "checkpoints_ppo/ppo_final.safetensors",
+  "device": "Cuda(CudaDevice(DeviceId(1)))",
+  "results": [
+    {
+      "floor": 1,
+      "episodes": 5,
+      "avg_score": 2000.0,
+      "avg_kills": 10.0,
+      "avg_reward": 27.735000729560852,
+      "best_score": 2000,
+      "best_kills": 10,
+      "completed": 5
+    },
+    {
+      "floor": 2,
+      "episodes": 5,
+      "avg_score": 1000.0,
+      "avg_kills": 5.0,
+      "avg_reward": 25.49000062327832,
+      "best_score": 1000,
+      "best_kills": 5,
+      "completed": 5
+    },
+    {
+      "floor": 3,
+      "episodes": 5,
+      "avg_score": 2000.0,
+      "avg_kills": 10.0,
+      "avg_reward": 47.515001001767814,
+      "best_score": 2000,
+      "best_kills": 10,
+      "completed": 5
+    },
+    {
+      "floor": 4,
+      "episodes": 5,
+      "avg_score": 1200.0,
+      "avg_kills": 6.0,
+      "avg_reward": 58.24000097904354,
+      "best_score": 1200,
+      "best_kills": 6,
+      "completed": 5
+    },
+    {
+      "floor": 5,
+      "episodes": 5,
+      "avg_score": 1200.0,
+      "avg_kills": 6.0,
+      "avg_reward": 21.14000077266246,
+      "best_score": 1200,
+      "best_kills": 6,
+      "completed": 5
+    }
+  ],
+  "summary": "GOAL MET: all floors >= 80%% pass. weakest=2 (avg_score=1000)"
+}

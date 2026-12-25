@@ -721,6 +721,18 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
     let mut agent = PpoAgent::new(&device, config.clone())?;
 
     std::fs::create_dir_all(&args.checkpoint_dir)?;
+
+    // Remove any leftover ppo_step_*.safetensors from older versions;
+    // we now use the two-file rotation (ppo_latest / ppo_latest_prev).
+    if let Ok(entries) = std::fs::read_dir(&args.checkpoint_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("ppo_step_") && name.ends_with(".safetensors") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     let mut total_steps: u64 = 0;
     let mut best_ep_return = f64::NEG_INFINITY;
     let mut episode: u64 = 0;
@@ -943,11 +955,16 @@ pub fn train_ppo(args: &PpoArgs) -> Result<()> {
         last_avg100 = avg_ret;
 
         if total_steps.saturating_sub(last_save) >= 100_000 {
-            agent.save(
-                &args
-                    .checkpoint_dir
-                    .join(format!("ppo_step_{total_steps}.safetensors")),
-            )?;
+            // Two-checkpoint rotation: keep only the latest model and a copy
+            // of the previous latest as a resume backup. This replaces the
+            // old behavior of saving ppo_step_*.safetensors every 100k steps,
+            // which accumulated hundreds of files.
+            let latest = args.checkpoint_dir.join("ppo_latest.safetensors");
+            let prev = args.checkpoint_dir.join("ppo_latest_prev.safetensors");
+            if latest.exists() {
+                let _ = std::fs::copy(&latest, &prev);
+            }
+            agent.save(&latest)?;
             save_meta(&args.checkpoint_dir, total_steps, best_ep_return, episode)?;
             last_save = total_steps;
         }

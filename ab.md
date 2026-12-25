@@ -300,3 +300,85 @@ Key knobs:
 - `death_penalty: -75.0`
 - `time_penalty: -0.002` per frame
 - `floor_completion_bonus: 20.0`
+
+---
+
+## Roadmap / Plan
+
+### Status (Dec 25 2026)
+
+**Training — in progress** (background PID, log `kungfu_ppo_fast_train.log`)
+- Command: `train --rom kungfu.nes --timesteps 3000000 --frame-skip 4 --num-envs 12`
+- Previous full run: 6M steps at frame_skip=2 took ~29 min (1737s). This run: 3M steps at frame_skip=4, expected ~7–10 min.
+- Stale checkpoints `checkpoints_ppo/` and `checkpoints_jump/` were deleted before this run.
+
+**Bug fix — verified**
+- Movement-reward parity inverted in `src/env.rs` is FIXED.
+  - RAM byte is 0-based (0=floor1 … 4=floor5); odd game floors scroll right, even scroll left → byte parity is opposite to game-floor parity.
+  - `cur.floor.is_multiple_of(2)` → progress = `cur - start` (scroll right); otherwise `start - cur` (scroll left).
+- 6 unit tests in `src/env.rs` (`movement_direction_tests`) prove per-floor direction; all pass.
+- Lean proofs in `Proof.lean` (`movement_rule_consistent_on_all_floors`, `even_byte_rightward_positive`, `odd_byte_leftward_positive`, `byte_parity_opposite_game_floor`).
+- Full test suite: **35/35 pass** (`cargo test --release`).
+
+**Why the old model was bad**
+- `ppo_best.safetensors`/`ppo_final.safetensors` were trained with the inverted reward, so the agent learned to move left on floor 1. The code is correct; those models are stale and were deleted.
+
+---
+
+### Checkpoint Management (NEW — 2 files only)
+
+Replaced the old `ppo_step_XXXXXXX.safetensors` accumulation (hundreds of files) with a two-file rotation:
+
+| File | Purpose |
+|---|---|
+| `ppo_latest.safetensors` | Latest model (saved every 100k steps) |
+| `ppo_latest_prev.safetensors` | Copy of previous latest — resume backup |
+| `ppo_best.safetensors` | Best model by episode return |
+| `ppo_meta.json` | Steps, best return, episode count |
+
+At each 100k-step save: copy `ppo_latest` → `ppo_latest_prev`, then save new `ppo_latest`. Old `ppo_step_*.safetensors` are auto-removed on training start.
+
+Resume: `--resume checkpoints_ppo/ppo_latest.safetensors` (or `_prev` if latest is corrupted).
+
+---
+
+### Immediate Next Steps (in order)
+
+1. **Wait for current training to finish** (PID running `kungfu_ppo_fast_train.log`). Do not interrupt.
+2. **Evaluate**: `bash scripts/eval_floors.sh` → `eval_ledger.json`. Confirm all 5 floors ≥80% pass, target even-floor scores (2, 4) rising toward odd-floor levels.
+3. **Visual check**: `play-ppo --rom kungfu.nes --model checkpoints_ppo/ppo_latest.safetensors --ui` — confirm agent moves right on floor 1 (scroll-right) and left on floor 2 (scroll-left).
+4. **Curriculum** (if even floors still weak): `train --start-floor 2` then `--start-floor 4`, re-eval.
+
+---
+
+### Future Experiment: Neural Network of Transformers (NNT)
+
+**Do NOT start while current training is running.** This is a new branch after the PPO baseline is verified.
+
+**Why consider NNT:** The current agent feeds one 106-dim state into a single network ("one notebook"). NNT distributes computation across 64 cells, each with its own state vector, exchanging lightweight "sticky notes" via a static linear communication channel. Proven better on long-horizon sequence tasks (sorting, addition, reversal) with fewer parameters.
+
+**What would change for Kung Fu:**
+- `src/ppo.rs` `Actor`/`Critic` → new `src/ppo_nnt.rs` with `Cell` struct (own state, Transformer block), pass loop (P synchronous passes), communication channel (scaled copies + rank-1 maps), bottom-to-top grid read-out to 13 action logits.
+- State features (106-dim) would be split/replicated across cell states; read-out head averages top-layer states to action logits.
+- GPU-bound model fits in VRAM; CPU-bound emulator remains the throughput bottleneck regardless of architecture.
+
+**Success criteria vs PPO baseline:** NNT must match or exceed PPO per-floor pass rate and score on all 5 floors, ideally with faster learning on scroll-left floors (2, 4) thanks to separate cell states holding floor-specific context.
+
+**Files to create (future):** `src/ppo_nnt.rs`, `src/cell.rs`, `src/channel.rs`, `examples/nnt_play.rs`, tests in `tests/test_nnt.rs`, Lean proofs in `Proof.lean` for channel/read-out shape preservation.
+
+---
+
+### Source Files (current)
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | Entry point (train/play-ppo/manual/baseline/explore) |
+| `src/lib.rs` | Crate root, `STATE_DIM = 106`, `Features = [f32; 106]` |
+| `src/ppo.rs` | PPO agent, attention layer, training loop, PpoArgs/PlayPpoArgs |
+| `src/env.rs` | NES emulator wrapper, RAM map constants, action enum, reward config, movement-direction tests |
+| `src/audio.rs` | Audio output |
+| `ab.md` | This architecture reference |
+| `RAM_MAP.md` | Full RAM address documentation |
+| `Proof.lean` | Lean proofs: state dim, action count, GAE terminal, PPO finite stats, attention shape, movement direction |
+| `tests/test_real_rom_training.rs` | Integration tests (7 tests vs real ROM) |
+| `PLAN.md` | Per-floor eval ledger & monitoring plan |

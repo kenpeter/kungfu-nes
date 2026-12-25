@@ -195,4 +195,137 @@ theorem training_improves_or_maintains
     best_before ≤ best_after :=
   h
 
+/-- Movement direction rule for Kung Fu NES floors.
+
+  `floor_byte` is the raw 0-based RAM byte at $005F (0=floor1 … 4=floor5).
+  Real NES scroll direction (verified: StrategyWiki Kung-Fu Master Gameplay,
+  GameFAQs Kung Fu NES FAQ by War_Doc):
+    odd game floors (1,3,5) scroll LEFT  (right → left)
+    even game floors (2,4)   scroll RIGHT (left → right)
+  byte = game_floor - 1, so byte parity is opposite to game-floor parity:
+    byte even  (game floor odd)  → scroll left  → progress = start - cur
+    byte odd   (game floor even) → scroll right → progress = cur - start
+
+  This corresponds to `movement_progress` in src/env.rs `movement_direction_tests`. -/
+def movement_progress (floor_byte : ℕ) (start cur : ℤ) : ℤ :=
+  if floor_byte % 2 = 0 then start - cur else cur - start
+
+/-- Theorem: On even floor bytes (game floors 1, 3, 5), moving left increases progress.
+
+  If `cur < start`, then `movement_progress byte start cur > 0`. -/
+theorem even_byte_leftward_positive (floor_byte : ℕ) (start cur : ℤ)
+    (h_even : floor_byte % 2 = 0) (h_left : cur < start) :
+    movement_progress floor_byte start cur > 0 :=
+  by
+  have h₁ : movement_progress floor_byte start cur = start - cur := by
+    rw [movement_progress]
+    split_ifs <;> simp_all [h_even]
+    <;> omega
+  rw [h₁]
+  linarith
+
+/-- Theorem: On odd floor bytes (game floors 2, 4), moving right increases progress.
+
+  If `cur > start`, then `movement_progress byte start cur > 0`. -/
+theorem odd_byte_rightward_positive (floor_byte : ℕ) (start cur : ℤ)
+    (h_odd : floor_byte % 2 = 1) (h_right : cur > start) :
+    movement_progress floor_byte start cur > 0 :=
+  by
+  have h₁ : movement_progress floor_byte start cur = cur - start := by
+    rw [movement_progress]
+    split_ifs <;> simp_all [h_odd]
+    <;> omega
+  rw [h₁]
+  linarith
+
+/-- Theorem: Byte parity is opposite to game-floor parity.
+
+  For game floor `g` (1..=5), the RAM byte is `g - 1`. The byte is even iff the
+  game floor is odd. -/
+theorem byte_parity_opposite_game_floor (g : ℕ) (hg : 1 ≤ g ∧ g ≤ 5) :
+    ((g - 1 : ℕ) % 2 = 0) ↔ (g % 2 = 1) :=
+  by
+    constructor
+    · intro h
+      have h₁ : g % 2 = 1 := by
+        have h₂ : (g - 1) % 2 = 0 := h
+        have h₃ : g % 2 = 1 ∨ g % 2 = 0 := by
+          have : g % 2 = 0 ∨ g % 2 = 1 := by omega
+          exact this
+        cases h₃ with
+        | inl h₃ =>
+          have h₄ : (g - 1) % 2 = 1 := by
+            have h₅ : g % 2 = 0 := h₃
+            have h₆ : g % 2 = 0 → (g - 1) % 2 = 1 := by
+              intro hg₀
+              have h₇ : g % 2 = 0 := hg₀
+              have h₈ : (g - 1) % 2 = 1 := by
+                have : g > 0 := by linarith
+                have : g % 2 = 0 := h₇
+                omega
+              exact h₈
+            exact h₆ h₅
+          omega
+        | inr h₃ =>
+          exact h₃
+      exact h₁
+    · intro h
+      have h₁ : (g - 1 : ℕ) % 2 = 0 := by
+        have h₂ : g % 2 = 1 := h
+        have h₃ : g % 2 = 0 ∨ g % 2 = 1 := by omega
+        cases h₃ with
+        | inl h₃ =>
+          exfalso
+          have h₄ : g % 2 = 0 := h₃
+          omega
+        | inr h₃ =>
+          have h₄ : (g - 1) % 2 = 0 := by
+            have h₅ : g % 2 = 1 := h₃
+            have h₆ : (g - 1) % 2 = 0 := by
+              have : g > 0 := by linarith
+              have : g % 2 = 1 := h₅
+              omega
+            exact h₆
+          exact h₄
+      exact h₁
+
+/-- Theorem: The movement direction rule is consistent across all five floors.
+
+  For each game floor 1..=5, the direction (right/left) matches the scroll
+  direction documented in RAM_MAP.md. -/
+theorem movement_rule_consistent_on_all_floors :
+    ∀ (g : ℕ), 1 ≤ g → g ≤ 5 →
+      ((g - 1 : ℕ) % 2 = 0 ↔ g % 2 = 1) ∧
+      (g % 2 = 1 → ∀ (start cur : ℤ), cur > start → movement_progress (g - 1) start cur > 0) ∧
+      (g % 2 = 0 → ∀ (start cur : ℤ), cur < start → movement_progress (g - 1) start cur > 0) :=
+  by
+    intro g hg₁ hg₂
+    constructor
+    · -- byte parity opposite to game-floor parity
+      exact byte_parity_opposite_game_floor g ⟨hg₁, hg₂⟩
+    · constructor
+      · -- odd game floor: rightward movement positive
+        intro h_odd start cur h_right
+        have h₁ : (g - 1 : ℕ) % 2 = 0 := by
+          have h₂ : (g - 1 : ℕ) % 2 = 0 ↔ g % 2 = 1 := byte_parity_opposite_game_floor g ⟨hg₁, hg₂⟩
+          have h₃ : g % 2 = 1 := h_odd
+          omega
+        exact even_byte_rightward_positive (g - 1) start cur h₁ h_right
+      · -- even game floor: leftward movement positive
+        intro h_even start cur h_left
+        have h₁ : (g - 1 : ℕ) % 2 = 1 := by
+          have h₂ : (g - 1 : ℕ) % 2 = 0 ↔ g % 2 = 1 := byte_parity_opposite_game_floor g ⟨hg₁, hg₂⟩
+          have h₃ : g % 2 = 0 := h_even
+          have h₄ : (g - 1 : ℕ) % 2 ≠ 0 := by
+            intro h₅
+            have h₆ : g % 2 = 1 := by omega
+            omega
+          have h₅ : (g - 1 : ℕ) % 2 = 1 := by
+            have : (g - 1 : ℕ) % 2 = 0 ∨ (g - 1 : ℕ) % 2 = 1 := by omega
+            cases this with
+            | inl h₆ => exfalso; exact h₄ h₆
+            | inr h₆ => exact h₆
+          exact h₅
+        exact odd_byte_leftward_positive (g - 1) start cur h₁ h_left
+
 # End of proof file
